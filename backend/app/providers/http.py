@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -19,17 +20,33 @@ from app.core.security import assert_public_https_url
 
 MAX_RETRIES = 5
 MAX_RETRY_AFTER_SECONDS = 120
-_retry_observer: contextvars.ContextVar[Callable[[dict], None] | None] = contextvars.ContextVar(
-    "provider_retry_observer", default=None)
+_attempt_observer: contextvars.ContextVar[Callable[[dict], None] | None] = contextvars.ContextVar(
+    "provider_http_attempt_observer", default=None)
+_TIMEOUT_TYPES = (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout)
+_RESPONSE_HEADERS = {
+    "content-type", "date", "retry-after", "server", "x-correlation-id",
+    "x-goog-request-id", "x-request-id", "x-cloud-trace-context",
+}
 
 
 @contextmanager
-def observe_retries(observer: Callable[[dict], None]):
-    token = _retry_observer.set(observer)
+def observe_http_attempts(observer: Callable[[dict], None]):
+    token = _attempt_observer.set(observer)
     try:
         yield
     finally:
-        _retry_observer.reset(token)
+        _attempt_observer.reset(token)
+
+
+def _response_metadata(response: httpx.Response | None) -> dict:
+    if response is None:
+        return {}
+    headers = {
+        name: response.headers[name][:256]
+        for name in _RESPONSE_HEADERS
+        if name in response.headers
+    }
+    return {"http_status": response.status_code, "headers": headers}
 
 
 def _safe_provider_message(response: httpx.Response) -> str | None:
@@ -100,23 +117,58 @@ class ProviderHTTP:
         """Retry idempotent calls on transient errors; others only if surely not accepted."""
         idempotent = method == "GET" if idempotent is None else idempotent
         retry_limit = self.max_retries if retry_limit is None else min(max(0, retry_limit), MAX_RETRIES)
+        correlation_id = uuid4().hex
+        request_method = method.upper()
+        request_path = urlsplit(url).path
+        request_started = time.monotonic()
+        attempt_diagnostics = []
         attempt = 0
         while True:
+            response = None
+            timeout_type = None
+            exception_type = None
+            attempt_started = time.monotonic()
             try:
                 response = self.client.request(method, url, **kwargs)
                 if response.is_success:
+                    diagnostic = {
+                        "correlation_id": correlation_id,
+                        "provider": self.provider,
+                        "method": request_method,
+                        "path": request_path,
+                        "attempt": attempt + 1,
+                        "duration_ms": int((time.monotonic() - attempt_started) * 1000),
+                        "total_duration_ms": int((time.monotonic() - request_started) * 1000),
+                        "http_status": response.status_code,
+                        "timeout_type": None,
+                        "retry_status": "succeeded",
+                        "response_metadata": _response_metadata(response),
+                    }
+                    attempt_diagnostics.append(diagnostic)
+                    observer = _attempt_observer.get()
+                    if observer:
+                        observer(diagnostic)
                     return response
                 error = classify(response, self.provider)
                 retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
                 if retry_after is not None:
                     error.details["retry_after_seconds"] = retry_after
-            except httpx.ConnectError:
+            except httpx.TimeoutException as exc:
+                timeout_type = type(exc).__name__ if isinstance(exc, _TIMEOUT_TYPES) else "TimeoutException"
+                exception_type = timeout_type
+                elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+                error = AppError(
+                    "PROVIDER_TIMEOUT",
+                    f"{self.provider} {timeout_type} after {elapsed_ms} ms "
+                    f"(request {correlation_id}).",
+                )
+                retry_after = None
+            except httpx.ConnectError as exc:
+                exception_type = type(exc).__name__
                 error = AppError("PROVIDER_UNAVAILABLE", safe_to_resubmit=True)
                 retry_after = None
-            except httpx.TimeoutException:
-                error = AppError("PROVIDER_TIMEOUT")
-                retry_after = None
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
+                exception_type = type(exc).__name__
                 error = AppError("PROVIDER_UNAVAILABLE")
                 retry_after = None
             http_status = error.details.get("http_status")
@@ -124,29 +176,60 @@ class ProviderHTTP:
             transient_network_error = http_status is None and error.code in (
                 "PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT")
             transient = error.retryable and (transient_status or transient_network_error)
-            if not (transient and (idempotent or error.safe_to_resubmit)) or attempt >= retry_limit:
-                error.details.update(retry_attempts=attempt, retry_limit=retry_limit,
-                                     retry_status="exhausted" if attempt else "not_retried")
-                raise error
+            can_retry = transient and (idempotent or error.safe_to_resubmit) and attempt < retry_limit
             if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
-                error.details.update(retry_attempts=attempt, retry_limit=retry_limit,
-                                     retry_status="not_retried_retry_after_too_long")
+                can_retry = False
+                retry_status = "not_retried_retry_after_too_long"
+                delay = None
+            elif can_retry:
+                backoff = min(2 ** attempt, 20)
+                delay = max(self.random_source() * backoff, retry_after or 0)
+                retry_status = "retrying"
+            else:
+                delay = None
+                retry_status = "exhausted" if transient and attempt >= retry_limit else "not_retried"
+
+            elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+            diagnostic = {
+                "correlation_id": correlation_id,
+                "provider": self.provider,
+                "method": request_method,
+                "path": request_path,
+                "attempt": attempt + 1,
+                "duration_ms": elapsed_ms,
+                "total_duration_ms": int((time.monotonic() - request_started) * 1000),
+                "http_status": http_status,
+                "timeout_type": timeout_type,
+                "exception_type": exception_type,
+                "error_code": error.code,
+                "provider_message": error.details.get("provider_message"),
+                "retry_status": retry_status,
+                "retry_delay_seconds": round(delay, 3) if delay is not None else None,
+                "response_metadata": _response_metadata(response),
+            }
+            attempt_diagnostics.append(diagnostic)
+            observer = _attempt_observer.get()
+            if observer:
+                observer(diagnostic)
+
+            if not can_retry:
+                error.details.update(
+                    correlation_id=correlation_id,
+                    request_method=request_method,
+                    request_path=request_path,
+                    http_status=http_status,
+                    timeout_type=timeout_type,
+                    exception_type=exception_type,
+                    attempt_duration_ms=elapsed_ms if timeout_type else None,
+                    response_metadata=_response_metadata(response),
+                    total_duration_ms=int((time.monotonic() - request_started) * 1000),
+                    attempt_diagnostics=attempt_diagnostics,
+                    retry_attempts=attempt,
+                    retry_limit=retry_limit,
+                    retry_status=retry_status,
+                )
                 raise error
             attempt += 1
-            backoff = min(2 ** (attempt - 1), 20)
-            delay = max(self.random_source() * backoff, retry_after or 0)
-            retry_event = {
-                "provider": self.provider,
-                "attempt": attempt,
-                "retry_limit": retry_limit,
-                "error_code": error.code,
-                "http_status": http_status,
-                "provider_message": error.details.get("provider_message"),
-                "delay_seconds": round(delay, 3),
-            }
-            observer = _retry_observer.get()
-            if observer:
-                observer(retry_event)
             self.sleep(delay)
 
     def json(self, method: str, url: str, **kwargs) -> dict:

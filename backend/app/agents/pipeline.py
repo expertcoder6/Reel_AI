@@ -21,7 +21,7 @@ from app.container import Context
 from app.core.exceptions import QUOTA_CODES, AppError
 from app.media.composer import CompositionOptions, SceneInput, clean_workdir, target_size
 from app.providers.base import AvatarRequest, Provider, VideoRequest
-from app.providers.http import observe_retries
+from app.providers.http import observe_http_attempts
 from app.schemas.records import (
     Asset,
     Job,
@@ -134,26 +134,48 @@ class Pipeline:
         quota_service.authorize(self.ctx, job, provider, count_call=count_call,
                                 require_paid_approval=require_paid_approval)
         started, status, code = time.monotonic(), "succeeded", None
-        retry_events = []
+        http_attempts = []
+        request_metadata = {}
+        response_metadata = {}
 
-        def record_retry(event: dict) -> None:
-            retry_events.append(event)
-            status_text = f"HTTP {event['http_status']}" if event.get("http_status") else event["error_code"]
+        def record_attempt(event: dict) -> None:
+            if provider.info.name != "gemini":
+                return
+            http_attempts.append(event)
+            request_metadata.update(
+                correlation_id=event["correlation_id"], method=event["method"], path=event["path"])
+            response_metadata.update(
+                attempt_diagnostics=http_attempts,
+                http_status=event.get("http_status"),
+                response_metadata=event.get("response_metadata", {}),
+                total_duration_ms=event["total_duration_ms"])
+            if event["retry_status"] != "retrying":
+                return
+            if event.get("timeout_type"):
+                failure = event["timeout_type"]
+            elif event.get("http_status") is not None:
+                failure = f"HTTP {event['http_status']}"
+            else:
+                failure = event["error_code"]
             detail = f": {event['provider_message']}" if event.get("provider_message") else ""
             note(self.ctx, job.id,
-                 f"{provider.info.name} {operation} retry {event['attempt']}/{event['retry_limit']} "
-                 f"after {status_text}{detail}; retrying in {event['delay_seconds']}s",
-                 event_metadata={"retry_status": "retrying", **event})
+                 f"{provider.info.name} {operation} attempt {event['attempt']} "
+                 f"({failure}, {event['duration_ms']} ms){detail}; retrying in "
+                 f"{event['retry_delay_seconds']}s; correlation_id={event['correlation_id']}",
+                 event_metadata={"retry_status": "retrying", "http_attempt": event})
 
         try:
-            with observe_retries(record_retry):
+            with observe_http_attempts(record_attempt):
                 result = fn()
-            if retry_events:
+            retries = [event for event in http_attempts if event["retry_status"] == "retrying"]
+            if retries:
                 note(self.ctx, job.id,
-                     f"{provider.info.name} {operation} recovered after {len(retry_events)} retry "
-                     f"{'attempt' if len(retry_events) == 1 else 'attempts'}",
+                     f"{provider.info.name} {operation} recovered after {len(retries)} retry "
+                     f"{'attempt' if len(retries) == 1 else 'attempts'}; "
+                     f"correlation_id={http_attempts[-1]['correlation_id']}",
                      event_metadata={"retry_status": "recovered",
-                                     "retry_attempts": len(retry_events)})
+                                     "retry_attempts": len(retries),
+                                     "attempt_diagnostics": http_attempts})
             return result
         except AppError as exc:
             status, code = "failed", exc.code
@@ -167,6 +189,7 @@ class Pipeline:
                 job_id=job.id, scene_id=scene.id if scene else None, provider=provider.info.name,
                 operation=operation, model=provider.info.model, status=status, error_code=code,
                 duration_ms=int((time.monotonic() - started) * 1000),
+                request_metadata=request_metadata, response_metadata=response_metadata,
                 estimated_cost=quota_service.estimate_cost(provider, seconds)))
 
     @staticmethod

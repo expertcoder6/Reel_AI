@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from app.container import Context
 from app.core.exceptions import AppError
+from app.providers.http import observe_http_attempts
 from app.schemas.project import ProjectCreate, ProjectUpdate, SceneUpdate
 from app.schemas.records import Asset, Job, JobEvent, Project, ProviderCall, Scene, StoryboardRecord, utcnow
 from app.schemas.states import ACTIVE
@@ -140,16 +141,37 @@ def rewrite_prompt(ctx: Context, project_id: str, scene_number: int, instruction
     llm = ctx.providers.get("llm")
     quota_service.authorize(ctx, job, llm)
     status, code = "failed", None
+    attempt_diagnostics = []
+    request_metadata = {}
+    response_metadata = {}
+
+    def record_attempt(event: dict) -> None:
+        if llm.info.name != "gemini":
+            return
+        attempt_diagnostics.append(event)
+        request_metadata.update(
+            correlation_id=event["correlation_id"], method=event["method"], path=event["path"])
+        response_metadata.update(
+            attempt_diagnostics=attempt_diagnostics,
+            http_status=event.get("http_status"),
+            response_metadata=event.get("response_metadata", {}),
+            total_duration_ms=event["total_duration_ms"])
+
     try:
-        prompt = llm.rewrite_scene(board.scenes[scene_number - 1], instruction[:500])
+        with observe_http_attempts(record_attempt):
+            prompt = llm.rewrite_scene(board.scenes[scene_number - 1], instruction[:500])
         status = "succeeded"
     except AppError as exc:
         code = exc.code
+        if llm.info.name == "gemini":
+            response_metadata.update(exc.details)
         quota_service.record_failure(ctx, llm.info.name, exc)
         raise
     finally:
         ctx.repo.add(ProviderCall(job_id=job.id, provider=llm.info.name, operation="rewrite_scene",
-                                  model=llm.info.model, status=status, error_code=code))
+                                  model=llm.info.model, status=status, error_code=code,
+                                  request_metadata=request_metadata,
+                                  response_metadata=response_metadata))
     board.scenes[scene_number - 1].visual_prompt = prompt
     return save_storyboard(ctx, project_id, board.model_dump())
 
@@ -235,8 +257,9 @@ def retry_job(ctx: Context, job_id: str) -> Job:
     scenes = project_scenes(ctx, job.project_id)
     for scene in scenes:
         if scene.status in ("FAILED", "CANCELLED"):
-            if scene.provider_task_id and scene.submit_state == "submitted":
-                ctx.repo.update(Scene, scene.id, status="SUBMITTED", error_code=None,
+            if scene.provider_task_id:
+                ctx.repo.update(Scene, scene.id, status="SUBMITTED", submit_state="submitted",
+                                error_code=None,
                                 error_message=None)
             else:
                 _reset_scene(ctx, scene, drop_narration=False)

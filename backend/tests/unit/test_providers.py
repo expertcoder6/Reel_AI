@@ -275,7 +275,8 @@ def test_gemini_repeated_503_fails_after_bounded_retries():
     provider = GeminiLLM(
         SETTINGS.model_copy(update={"max_provider_retries": 2}),
         transport(lambda _: httpx.Response(
-            503, json={"error": {"message": "temporarily unavailable"}}), log),
+            503, headers={"x-goog-request-id": "google-request-503"},
+            json={"error": {"message": "temporarily unavailable"}}), log),
     )
     provider.http.sleep = sleeps.append
     provider.http.random_source = lambda: 0.5
@@ -289,6 +290,42 @@ def test_gemini_repeated_503_fails_after_bounded_retries():
     assert error.value.details["retry_attempts"] == 2
     assert error.value.details["retry_status"] == "exhausted"
     assert "temporarily unavailable" in error.value.message
+    final_attempt = error.value.details["attempt_diagnostics"][-1]
+    assert final_attempt["response_metadata"]["headers"]["x-goog-request-id"] == "google-request-503"
+
+
+@pytest.mark.parametrize("timeout_type", [
+    httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout,
+])
+def test_gemini_timeout_diagnostics_capture_each_timeout_type(timeout_type):
+    log = []
+
+    def handler(request):
+        log.append(request)
+        raise timeout_type("simulated timeout", request=request)
+
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"max_provider_retries": 2}),
+        transport(handler, []),
+    )
+    provider.http.sleep = lambda _: None
+
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard({"prompt": "test"})
+
+    details = error.value.details
+    attempts = details["attempt_diagnostics"]
+    assert error.value.code == "PROVIDER_TIMEOUT"
+    assert details["timeout_type"] == timeout_type.__name__
+    assert details["http_status"] is None
+    assert details["retry_attempts"] == 2 and details["retry_status"] == "exhausted"
+    assert len(log) == len(attempts) == 3
+    assert len({attempt["correlation_id"] for attempt in attempts}) == 1
+    assert all(attempt["timeout_type"] == timeout_type.__name__ for attempt in attempts)
+    assert all(attempt["duration_ms"] >= 0 for attempt in attempts)
+    assert details["attempt_duration_ms"] == attempts[-1]["duration_ms"]
+    assert details["response_metadata"] == {}
+    assert details["correlation_id"] in error.value.message
 
 
 def test_gemini_honors_retry_after_for_rate_limits():

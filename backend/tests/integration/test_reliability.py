@@ -297,7 +297,7 @@ def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
     def handler(request):
         requests.append(request)
         if len(requests) <= 3:
-            return httpx.Response(503, json={"error": {"message": "temporarily unavailable"}})
+            raise httpx.ReadTimeout("simulated Gemini read timeout", request=request)
         return httpx.Response(200, json={
             "candidates": [{"content": {"parts": [{"text": json.dumps(board)}]}}],
         })
@@ -315,12 +315,25 @@ def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
     failed = pipeline.drive(job.id)
 
     assert failed.status == S.FAILED
-    assert failed.error_code == "PROVIDER_UNAVAILABLE" and failed.error_retryable
-    assert "temporarily unavailable" in failed.error_message
+    assert failed.error_code == "PROVIDER_TIMEOUT" and failed.error_retryable
+    assert "ReadTimeout" in failed.error_message
     failure_event = next(event for event in reversed(ctx.repo.list(JobEvent, job_id=job.id))
                          if event.to_status == S.FAILED)
     assert failure_event.from_status == S.SCRIPT_GENERATING
     assert failure_event.metadata_json["retry_attempts"] == 2
+    attempts = failure_event.metadata_json["attempt_diagnostics"]
+    assert len(attempts) == 3
+    assert all(attempt["timeout_type"] == "ReadTimeout" for attempt in attempts)
+    assert all(attempt["duration_ms"] >= 0 for attempt in attempts)
+    assert len({attempt["correlation_id"] for attempt in attempts}) == 1
+    failed_call = ctx.repo.list(ProviderCall, job_id=job.id)[-1]
+    assert failed_call.request_metadata["correlation_id"] == attempts[0]["correlation_id"]
+    assert failed_call.response_metadata["attempt_diagnostics"] == attempts
+    assert failed_call.duration_ms >= sum(attempt["duration_ms"] for attempt in attempts)
+    assert svc.project_scenes(ctx, project.id) == []
+    provider_calls = ctx.repo.list(ProviderCall, job_id=job.id)
+    assert all(call.provider == "gemini" and call.operation == "storyboard" for call in provider_calls)
+    assert "generation_approval" not in failed.progress_metadata
     assert sum(event.metadata_json.get("retry_status") == "retrying"
                for event in ctx.repo.list(JobEvent, job_id=job.id)) == 2
 
@@ -330,6 +343,9 @@ def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
     assert result.status == S.AWAITING_STORYBOARD_APPROVAL
     assert len(requests) == 4
     assert len(ctx.repo.list(StoryboardRecord, project_id=project.id)) == 1
+    successful_call = ctx.repo.list(ProviderCall, job_id=job.id)[-1]
+    assert successful_call.request_metadata["correlation_id"] != attempts[0]["correlation_id"]
+    assert successful_call.response_metadata["attempt_diagnostics"][-1]["retry_status"] == "succeeded"
 
 
 def awaiting_agnes_trial(make_ctx, submit_errors=(), context=None):
@@ -453,30 +469,6 @@ def test_uncertain_submission_cannot_be_retried_or_regenerated(ctx):
     assert scene.submit_state == "submitting"
     assert video.submissions == 1
 
-
-def test_retry_polls_known_failed_video_task_without_resubmitting(ctx):
-    class FailedTaskVideo(ScriptedVideo):
-        def poll(self, task_id):
-            return TaskStatus("failed", error="generation failed")
-
-    video = FailedTaskVideo(ctx)
-    project, job_id, pipe = approved(ctx, provider=video)
-    svc.approve_storyboard(ctx, project.id)
-
-    failed = pipe.drive(job_id)
-    scene = svc.project_scenes(ctx, project.id)[0]
-    task_id = scene.provider_task_id
-    assert failed.status == S.FAILED
-    assert task_id and scene.submit_state == "submitted"
-    assert video.submissions == 1
-
-    svc.retry_job(ctx, job_id)
-    retried = pipe.drive(job_id)
-    scene = svc.project_scenes(ctx, project.id)[0]
-    assert retried.status == S.FAILED
-    assert scene.provider_task_id == task_id
-    assert video.submissions == 1
-
     events_before = [event.id for event in ctx.repo.list(JobEvent, job_id=job_id)]
     calls_before = [call.id for call in ctx.repo.list(ProviderCall, job_id=job_id)]
     with pytest.raises(AppError, match="SUBMISSION_UNCERTAIN") as error:
@@ -493,6 +485,28 @@ def test_retry_polls_known_failed_video_task_without_resubmitting(ctx):
     assert [event.id for event in ctx.repo.list(JobEvent, job_id=job_id)] == events_before
     assert [call.id for call in ctx.repo.list(ProviderCall, job_id=job_id)] == calls_before
 
+
+def test_retry_polls_known_failed_video_task_without_resubmitting(ctx):
+    class FailedTaskVideo(ScriptedVideo):
+        def poll(self, task_id):
+            return TaskStatus("failed", error="generation failed")
+
+    video = FailedTaskVideo(ctx)
+    project, job_id, pipe = approved(ctx, provider=video)
+
+    failed = pipe.drive(job_id)
+    scene = svc.project_scenes(ctx, project.id)[0]
+    task_id = scene.provider_task_id
+    assert failed.status == S.FAILED
+    assert task_id and scene.submit_state == "submitted"
+    assert video.submissions == 1
+
+    svc.retry_job(ctx, job_id)
+    retried = pipe.drive(job_id)
+    scene = svc.project_scenes(ctx, project.id)[0]
+    assert retried.status == S.FAILED
+    assert scene.provider_task_id == task_id
+    assert video.submissions == 1
 
 def test_uncertain_retry_preserves_existing_provider_task_id(ctx):
     project, job_id, _ = approved(ctx)
