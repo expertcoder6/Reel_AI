@@ -1,0 +1,375 @@
+"""Adapter request/response handling against simulated HTTP. These do NOT prove the real APIs work."""
+import json
+import logging
+
+import httpx
+import pytest
+
+from app.core.config import Settings
+from app.core.exceptions import AppError
+from app.media.ffmpeg import FFmpeg
+from app.providers.avatar.magic_hour import MagicHourAvatar
+from app.providers.base import AvatarRequest, VideoRequest
+from app.providers.http import ProviderHTTP, download
+from app.providers.llm.gemini import GeminiLLM
+from app.providers.registry import ProviderRegistry
+from app.providers.speech.elevenlabs import ElevenLabsSpeech
+from app.providers.video.agnes import AgnesVideo
+from app.providers.video.byteplus import BytePlusVideo
+from app.providers.video.magic_hour import MagicHourVideo
+
+SETTINGS = Settings(agnes_api_key="k", agnes_video_model="agnes-video-2.5-flash", byteplus_api_key="k",
+                    byteplus_video_model="m", magic_hour_api_key="k", elevenlabs_api_key="k",
+                    elevenlabs_voice_id="voice1", gemini_api_key="k", gemini_model="g", max_provider_retries=0)
+REQUEST = VideoRequest("a cup", 5.2, "16:9", "720p")
+
+
+def transport(handler, log):
+    def inner(request):
+        log.append(request)
+        return handler(request)
+
+    return httpx.MockTransport(inner)
+
+
+def test_agnes_submit_and_poll():
+    log = []
+    def handler(r):
+        if r.method == "POST":
+            return httpx.Response(200, json={"video_id": "v1"})
+        return httpx.Response(200, json={"status": "completed", "url": "https://cdn.test/v.mp4"})
+    settings = SETTINGS.model_copy(update={"agnes_base_url": "https://apihub.agnes-ai.com/v1"})
+    provider = AgnesVideo(settings, transport(handler, log))
+    assert provider.info.model == "agnes-video-2.5-flash"
+    assert provider.info.capabilities.aspect_ratios == ("21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
+    assert provider.submit(VideoRequest("a cup", 5, "16:9", "720p")) == "v1"
+    body = json.loads(log[0].content)
+    assert body["model"] == "agnes-video-2.5-flash" and body["seconds"] == "5" and body["size"] == "720P"
+    assert log[0].url.path == "/v1/videos" and log[0].headers["Authorization"] == "Bearer k"
+    assert provider.poll("v1").result_url.endswith("v.mp4")
+    assert log[1].url.path == "/agnesapi" and log[1].url.params["video_id"] == "v1"
+
+
+def test_agnes_trial_submission_does_not_retry_transient_failure():
+    log = []
+    settings = SETTINGS.model_copy(update={"agnes_billing": "trial", "max_provider_retries": 2})
+    provider = AgnesVideo(
+        settings, transport(lambda r: httpx.Response(429), log))
+    with pytest.raises(AppError) as error:
+        provider.submit(VideoRequest("a person", 4, "16:9", "720p"))
+    assert error.value.code == "RATE_LIMITED"
+    assert len(log) == 1
+
+
+@pytest.mark.parametrize("duration", [3, 13, 5.2])
+def test_agnes_rejects_unsupported_duration_without_submitting(duration):
+    log = []
+    provider = AgnesVideo(SETTINGS, transport(lambda r: httpx.Response(200, json={"video_id": "v1"}), log))
+    with pytest.raises(AppError) as error:
+        provider.submit(VideoRequest("a cup", duration, "16:9", "720p"))
+    assert error.value.code == "UNSUPPORTED_CAPABILITY"
+    assert log == []
+
+
+def test_agnes_failed_task_surfaces_sanitized_provider_error():
+    provider = AgnesVideo(
+        SETTINGS,
+        transport(lambda r: httpx.Response(
+            200, json={"status": "failed", "error": {"message": "Invalid request; token=do-not-show"}}), []))
+    result = provider.poll("v1")
+    assert result.state == "failed"
+    assert "Invalid request" in result.error
+    assert "do-not-show" not in result.error
+
+
+def test_byteplus_submit_and_poll():
+    log = []
+    def handler(r):
+        if r.method == "POST":
+            return httpx.Response(200, json={"id": "cgt-1"})
+        return httpx.Response(200, json={"status": "succeeded", "content": {"video_url": "https://c.test/a"}})
+    provider = BytePlusVideo(SETTINGS, transport(handler, log))
+    assert provider.info.capabilities.reference_images is False
+    assert provider.submit(REQUEST) == "cgt-1"
+    assert log[0].url.path == "/api/v3/contents/generations/tasks"
+    assert json.loads(log[0].content)["generate_audio"] is False
+    assert provider.poll("cgt-1").state == "succeeded"
+    assert provider.poll("../x").state == "failed"
+
+
+def test_registry_logs_adapter_and_mode_without_secrets(tmp_path, caplog):
+    settings = Settings(video_provider="mock", gemini_api_key="never-log-this")
+    registry = ProviderRegistry(settings, FFmpeg(), tmp_path)
+    with caplog.at_level(logging.INFO, logger="app.providers.registry"):
+        provider = registry.get("video")
+    assert type(provider).__name__ == "MockVideo"
+    assert "provider=mock_video adapter=MockVideo mode=mock" in caplog.text
+    assert "never-log-this" not in caplog.text
+
+
+def test_registry_logs_real_adapter_mode_without_secrets(tmp_path, caplog):
+    settings = Settings(video_provider="agnes", agnes_api_key="never-log-this",
+                        agnes_video_model="agnes-video-2.5-flash")
+    registry = ProviderRegistry(settings, FFmpeg(), tmp_path)
+    with caplog.at_level(logging.INFO, logger="app.providers.registry"):
+        provider = registry.get("video")
+    assert type(provider).__name__ == "AgnesVideo"
+    assert "provider=agnes adapter=AgnesVideo mode=real" in caplog.text
+    assert "never-log-this" not in caplog.text
+
+
+def test_magic_hour_upload_then_create(tmp_path):
+    log = []
+    def handler(r):
+        if r.url.path == "/v1/files/upload-urls":
+            return httpx.Response(200, json={"items": [
+                {"upload_url": "https://up.test/i", "file_path": "api/i.png"},
+                {"upload_url": "https://up.test/a", "file_path": "api/a.mp3"}]})
+        if r.method == "PUT":
+            return httpx.Response(200)
+        if r.method == "POST":
+            return httpx.Response(200, json={"id": "p1", "credits_charged": 5})
+        return httpx.Response(200, json={"status": "complete", "downloads": [{"url": "https://d.test/v"}]})
+    (tmp_path / "i.png").write_bytes(b"i")
+    (tmp_path / "a.mp3").write_bytes(b"a")
+    provider = MagicHourAvatar(SETTINGS, transport(handler, log))
+    request = AvatarRequest(tmp_path / "i.png", tmp_path / "a.mp3", 3.0, "16:9", "720p", "scene-1")
+    assert provider.submit(request) == "p1"
+    create = log[-1]
+    assert create.headers["Idempotency-Key"] == "scene-1"
+    assert json.loads(create.content)["end_seconds"] == 3.0
+    assert json.loads(create.content)["resolution"] == "480p"
+    assert "authorization" not in log[1].headers  # no API key sent to the upload host
+    assert provider.poll("p1").result_url == "https://d.test/v"
+
+
+def test_magic_hour_video_estimates_and_submits_ltx_at_480p():
+    log = []
+
+    def handler(request):
+        if request.url.path == "/v1/estimate/video":
+            return httpx.Response(200, json={"estimated_credits": 144})
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "p-video", "credits_charged": 144})
+        return httpx.Response(200, json={"status": "complete",
+                                         "downloads": [{"url": "https://cdn.test/video.mp4"}],
+                                         "credits_charged": 144})
+
+    provider = MagicHourVideo(SETTINGS, transport(handler, log))
+    request = VideoRequest("a moving scene", 5.2, "16:9", "720p", idempotency_key="scene-attempt-1")
+    assert provider.info.model == "ltx-2.5"
+    assert provider.info.capabilities.resolutions == ("480p",)
+    assert provider.estimate_credits(request) == 144
+    assert provider.submit(request) == "p-video"
+    estimate, submit = log[:2]
+    assert estimate.url.path == "/v1/estimate/video"
+    assert estimate.url.params["tool"] == "text-to-video"
+    assert estimate.url.params["model"] == "ltx-2.5"
+    assert estimate.url.params["resolution"] == "480p"
+    assert estimate.url.params["end_seconds"] == "6"
+    assert estimate.url.params["audio"] == "true"
+    body = json.loads(submit.content)
+    assert body == {"model": "ltx-2.5", "resolution": "480p", "end_seconds": 6,
+                    "aspect_ratio": "16:9", "audio": True, "style": {"prompt": "a moving scene"}}
+    assert submit.headers["Idempotency-Key"] == "scene-attempt-1"
+    assert provider.poll("p-video").credits_charged == 144
+    assert provider.poll("p-video").result_url == "https://cdn.test/video.mp4"
+
+
+def test_magic_hour_video_rejects_missing_idempotency_key():
+    provider = MagicHourVideo(SETTINGS, transport(lambda request: httpx.Response(200, json={"id": "p"}), []))
+    with pytest.raises(AppError) as error:
+        provider.submit(VideoRequest("a scene", 5, "16:9", "480p"))
+    assert error.value.code == "VALIDATION_ERROR"
+
+
+def test_magic_hour_video_rejects_undocumented_task_status():
+    provider = MagicHourVideo(
+        SETTINGS,
+        transport=transport(lambda request: httpx.Response(200, json={"status": "draft"}), []),
+    )
+    with pytest.raises(AppError) as error:
+        provider.poll("p-video")
+    assert error.value.code == "PROVIDER_BAD_RESPONSE"
+
+
+def test_magic_hour_avatar_rejects_undocumented_task_status():
+    provider = MagicHourAvatar(
+        SETTINGS,
+        transport=transport(lambda request: httpx.Response(200, json={"status": "draft"}), []),
+    )
+    with pytest.raises(AppError) as error:
+        provider.poll("p-avatar")
+    assert error.value.code == "PROVIDER_BAD_RESPONSE"
+
+
+@pytest.mark.parametrize("provider_type,task_id", [
+    (MagicHourVideo, "p-video"),
+    (MagicHourAvatar, "p-avatar"),
+])
+def test_magic_hour_rejects_invalid_reported_credits(provider_type, task_id):
+    provider = provider_type(
+        SETTINGS,
+        transport=transport(lambda request: httpx.Response(200, json={
+            "status": "complete", "downloads": [{"url": "https://cdn.test/video.mp4"}],
+            "credits_charged": "not-a-number",
+        }), []),
+    )
+    with pytest.raises(AppError) as error:
+        provider.poll(task_id)
+    assert error.value.code == "PROVIDER_BAD_RESPONSE"
+
+
+def test_elevenlabs_writes_audio(tmp_path):
+    log = []
+    provider = ElevenLabsSpeech(SETTINGS, transport(lambda r: httpx.Response(200, content=b"ID3x"), log))
+    provider.synthesize("hello", "English", "", tmp_path / "o.mp3")
+    assert (tmp_path / "o.mp3").read_bytes() == b"ID3x"
+    assert log[0].url.path == "/v1/text-to-speech/voice1" and log[0].headers["xi-api-key"] == "k"
+
+
+@pytest.mark.parametrize("text", ["not json", '{"title": "x"}', "[]"])
+def test_gemini_rejects_bad_output(text):
+    reply = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+    provider = GeminiLLM(SETTINGS, transport(lambda r: httpx.Response(200, json=reply), []))
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard({"prompt": "p"})
+    assert error.value.code == "PROVIDER_BAD_RESPONSE"
+
+
+def gemini_reply():
+    board = {
+        "title": "A test",
+        "concept": "Test",
+        "video_type": "cinematic",
+        "language": "English",
+        "target_duration_seconds": 4,
+        "scenes": [{"scene_number": 1, "scene_type": "cinematic", "duration_seconds": 4,
+                    "visual_prompt": "A quiet sunrise", "voiceover_text": "Good morning."}],
+    }
+    return {"candidates": [{"content": {"parts": [{"text": json.dumps(board)}]}}]}
+
+
+def test_gemini_recovers_from_transient_503():
+    log, sleeps = [], []
+    responses = [
+        httpx.Response(503, json={"error": {"message": "temporarily unavailable"}}),
+        httpx.Response(200, json=gemini_reply()),
+    ]
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"max_provider_retries": 2}),
+        transport(lambda _: responses.pop(0), log),
+    )
+    provider.http.sleep = sleeps.append
+    provider.http.random_source = lambda: 0.5
+
+    board = provider.generate_storyboard({"prompt": "test"})
+
+    assert board.title == "A test"
+    assert len(log) == 2 and sleeps == [0.5]
+    assert log[0].url.path.endswith("/models/g:generateContent")
+
+
+def test_gemini_repeated_503_fails_after_bounded_retries():
+    log, sleeps = [], []
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"max_provider_retries": 2}),
+        transport(lambda _: httpx.Response(
+            503, json={"error": {"message": "temporarily unavailable"}}), log),
+    )
+    provider.http.sleep = sleeps.append
+    provider.http.random_source = lambda: 0.5
+
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard({"prompt": "test"})
+
+    assert len(log) == 3 and sleeps == [0.5, 1.0]
+    assert error.value.code == "PROVIDER_UNAVAILABLE"
+    assert error.value.retryable is True
+    assert error.value.details["retry_attempts"] == 2
+    assert error.value.details["retry_status"] == "exhausted"
+    assert "temporarily unavailable" in error.value.message
+
+
+def test_gemini_honors_retry_after_for_rate_limits():
+    log, sleeps = [], []
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "3"},
+                       json={"error": {"message": "rate limit exceeded"}}),
+        httpx.Response(200, json=gemini_reply()),
+    ]
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"max_provider_retries": 2}),
+        transport(lambda _: responses.pop(0), log),
+    )
+    provider.http.sleep = sleeps.append
+    provider.http.random_source = lambda: 0.5
+
+    assert provider.generate_storyboard({"prompt": "test"}).title == "A test"
+    assert len(log) == 2 and sleeps == [3.0]
+
+
+@pytest.mark.parametrize(("status", "code", "message"), [
+    (401, "INVALID_API_KEY", "API key is invalid"),
+    (404, "PROVIDER_REQUEST_REJECTED", "model not found"),
+])
+def test_gemini_does_not_retry_permanent_errors(status, code, message):
+    log = []
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"max_provider_retries": 2}),
+        transport(lambda _: httpx.Response(status, json={"error": {"message": message}}), log),
+    )
+
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard({"prompt": "test"})
+
+    assert len(log) == 1
+    assert error.value.code == code
+    assert error.value.details["retry_attempts"] == 0
+    assert message in error.value.message
+
+
+@pytest.mark.parametrize("status,body,code", [
+    (401, "", "INVALID_API_KEY"), (402, "", "INSUFFICIENT_CREDITS"), (429, "", "RATE_LIMITED"),
+    (429, "quota_exceeded", "QUOTA_EXHAUSTED"), (500, "", "PROVIDER_UNAVAILABLE"),
+    (422, "", "PROVIDER_REQUEST_REJECTED")])
+def test_error_classification(status, body, code):
+    client = ProviderHTTP("x", "https://x.test", {}, 1, 0,
+                          transport(lambda r: httpx.Response(status, text=body), []))
+    with pytest.raises(AppError) as error:
+        client.request("GET", "/")
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize("method,status,calls", [("GET", 500, 3), ("POST", 500, 1), ("POST", 429, 3),
+                                                 ("GET", 401, 1)])
+def test_retry_policy_is_bounded_and_safe(method, status, calls):
+    log = []
+    client = ProviderHTTP("x", "https://x.test", {}, 1, 2,
+                          transport(lambda r: httpx.Response(status), log), sleep=lambda s: None)
+    with pytest.raises(AppError):
+        client.request(method, "/")
+    assert len(log) == calls
+
+
+def test_download_enforces_size_and_checks_redirects(tmp_path):
+    checked = []
+    def handler(r):
+        if r.url.path == "/a":
+            return httpx.Response(302, headers={"location": "https://other.test/b"})
+        return httpx.Response(200, content=b"x" * 10)
+    download("https://one.test/a", tmp_path / "f", 100, transport=httpx.MockTransport(handler),
+             check_url=checked.append)
+    assert checked == ["https://one.test/a", "https://other.test/b"]
+    with pytest.raises(AppError):
+        download("https://one.test/b", tmp_path / "g", 5, transport=httpx.MockTransport(handler),
+                 check_url=checked.append)
+
+
+def test_expired_download_url_is_not_retried(tmp_path):
+    with pytest.raises(AppError) as error:
+        download("https://cdn.test/expired", tmp_path / "expired.mp4", 100,
+                 transport=httpx.MockTransport(lambda r: httpx.Response(403)),
+                 check_url=lambda _: None)
+    assert error.value.code == "DOWNLOAD_FAILED"
+    assert error.value.retryable is False
