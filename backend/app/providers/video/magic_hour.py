@@ -21,7 +21,7 @@ class MagicHourVideo(VideoProvider):
             settings.missing_for("magic_hour"))
         self.http = ProviderHTTP("magic_hour", settings.magic_hour_base_url,
                                  {"Authorization": f"Bearer {settings.magic_hour_api_key.get_secret_value()}"},
-                                 settings.provider_timeout_seconds, settings.max_provider_retries, transport)
+                                 settings.provider_http_timeout, settings.max_provider_retries, transport)
 
     @staticmethod
     def _duration(request: VideoRequest) -> int:
@@ -35,7 +35,7 @@ class MagicHourVideo(VideoProvider):
         data = self.http.json(
             "GET", "/v1/estimate/video",
             params={"tool": "text-to-video", "model": MODEL, "resolution": RESOLUTION,
-                    "end_seconds": duration, "audio": "true"})
+                    "end_seconds": duration, "audio": str(request.generate_audio).lower()})
         credits = require(data, "estimated_credits")
         if isinstance(credits, bool) or not isinstance(credits, int) or credits < 0:
             raise AppError("PROVIDER_BAD_RESPONSE", "Magic Hour returned an invalid credit estimate.")
@@ -49,7 +49,7 @@ class MagicHourVideo(VideoProvider):
             "POST", "/v1/text-to-video", idempotent=False,
             headers={"Idempotency-Key": request.idempotency_key},
             json={"model": MODEL, "resolution": RESOLUTION, "end_seconds": duration,
-                  "aspect_ratio": request.aspect_ratio, "audio": True,
+                  "aspect_ratio": request.aspect_ratio, "audio": request.generate_audio,
                   "style": {"prompt": request.prompt}})
         return str(require(data, "id"))
 

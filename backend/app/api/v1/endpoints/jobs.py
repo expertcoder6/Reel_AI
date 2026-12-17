@@ -69,3 +69,11 @@ def approve_trial(job_id: str, ctx: Context = Depends(get_context)):
     job = svc.approve_agnes_trial(ctx, job_id)
     enqueue(job.id)
     return job_out(job)
+
+
+@router.post("/{job_id}/approve-lip-sync", status_code=202, response_model=JobOut,
+             dependencies=[Depends(rate_limit)])
+def approve_lip_sync(job_id: str, ctx: Context = Depends(get_context)):
+    job = svc.approve_lip_sync_review(ctx, job_id)
+    enqueue(job.id)
+    return job_out(ctx.repo.get(Job, job.id))

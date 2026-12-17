@@ -35,6 +35,12 @@ class SceneOut(Out):
     duration: float
     visual_prompt: str
     narration_text: str
+    camera_framing: str
+    character_id: str
+    character_action: str
+    facial_expression: str
+    speaker_visible: bool
+    lip_sync_required: bool
     status: str
     provider_name: str | None
     error_code: str | None

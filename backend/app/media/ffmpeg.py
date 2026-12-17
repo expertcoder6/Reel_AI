@@ -5,9 +5,17 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 from app.core.exceptions import AppError
+
+
+def _number(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -19,6 +27,14 @@ class MediaInfo:
     has_audio: bool
     video_codec: str | None
     audio_codec: str | None
+    audio_stream_count: int = 0
+    audio_duration: float | None = None
+    video_duration: float | None = None
+    video_start_time: float | None = None
+    audio_start_time: float | None = None
+    frame_rate: float | None = None
+    sample_rate: int | None = None
+    audio_channels: int | None = None
 
 
 class FFmpeg:
@@ -50,16 +66,40 @@ class FFmpeg:
         data = json.loads(result.stdout or "{}")
         streams = data.get("streams", [])
         video = next((s for s in streams if s.get("codec_type") == "video"), None)
-        audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        audio = audio_streams[0] if audio_streams else None
         if not video and not audio:
             raise AppError("MEDIA_INVALID", f"{path.name} has no media streams.")
+        try:
+            frame_rate = float(Fraction(video.get("avg_frame_rate") or video.get("r_frame_rate"))) if video else None
+        except (TypeError, ValueError, ZeroDivisionError):
+            frame_rate = None
+        try:
+            sample_rate = int(audio["sample_rate"]) if audio and audio.get("sample_rate") else None
+        except (TypeError, ValueError):
+            sample_rate = None
+        try:
+            channels = int(audio["channels"]) if audio and audio.get("channels") else None
+        except (TypeError, ValueError):
+            channels = None
+        container_duration = _number(data.get("format", {}).get("duration")) or 0.0
+        audio_duration = _number(audio.get("duration")) if audio else None
+        video_duration = _number(video.get("duration")) if video else None
         return MediaInfo(
-            duration=float(data.get("format", {}).get("duration") or 0),
+            duration=container_duration,
             width=video.get("width") if video else None,
             height=video.get("height") if video else None,
             has_video=video is not None, has_audio=audio is not None,
             video_codec=video.get("codec_name") if video else None,
             audio_codec=audio.get("codec_name") if audio else None,
+            audio_stream_count=len(audio_streams),
+            audio_duration=(audio_duration or container_duration) if audio else None,
+            video_duration=(video_duration or container_duration) if video else None,
+            video_start_time=_number(video.get("start_time")) if video else None,
+            audio_start_time=_number(audio.get("start_time")) if audio else None,
+            frame_rate=frame_rate,
+            sample_rate=sample_rate,
+            audio_channels=channels,
         )
 
     def verify_decodes(self, path: Path) -> None:

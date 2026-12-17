@@ -12,7 +12,9 @@ const LIMITS = [
   ["max_provider_calls_per_job", "Maximum provider calls per job"],
 ] as const;
 
-type Values = Record<string, number | boolean | string[]>;
+type Values = Record<string, number | boolean | string[] | {
+  enabled?: boolean; supported?: boolean; configured?: boolean; available?: boolean;
+}>;
 
 export default function Settings() {
   const { data, error } = useQuery({ queryKey: ["settings"], queryFn: () => api<Values>("/settings") });
@@ -20,6 +22,9 @@ export default function Settings() {
   if (error) return <Notice kind="error">{error.message}</Notice>;
   if (!data) return <Loading />;
   const disabled = data.disabled_providers as string[];
+  const lipSync = data.magic_hour_lip_sync as {
+    enabled?: boolean; supported?: boolean; configured?: boolean; available?: boolean;
+  } | undefined;
   return (
     <>
       <h1 className="text-2xl font-bold">Settings</h1>
@@ -43,6 +48,12 @@ export default function Settings() {
         Paid providers: <strong>{data.enable_paid_providers ? "enabled" : "disabled"}</strong>. Approval required:
         {" "}<strong>{data.require_paid_generation_approval ? "yes" : "no"}</strong>. Automatic paid fallback: never.
         These are set only in <code>.env</code>.
+      </Notice>
+      <Notice kind={lipSync?.available ? "info" : "error"}>
+        Magic Hour Lip Sync: <strong>{lipSync?.available ? "available" : "unavailable"}</strong>.
+        {" "}Feature flag: {lipSync?.enabled ? "enabled" : "disabled"}; provider combination:
+        {" "}{lipSync?.supported ? "supported" : "unsupported"}; credentials:
+        {" "}{lipSync?.configured ? "configured" : "missing"}. Configuration is read from backend and worker environment.
       </Notice>
     </>
   );

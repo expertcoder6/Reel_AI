@@ -27,7 +27,7 @@ class OpenAIStyleImage(ImageProvider):
                                  Capabilities(("text_to_image",), notes="Response shape unverified."),
                                  settings.missing_for(f"{vendor}_image"))
         self.http = ProviderHTTP(vendor, base, {"Authorization": f"Bearer {key.get_secret_value()}"},
-                                 settings.provider_timeout_seconds, settings.max_provider_retries, transport)
+                                 settings.provider_http_timeout, settings.max_provider_retries, transport)
 
     def generate_image(self, prompt: str, aspect_ratio: str, out: Path) -> None:
         w, h = target_size(aspect_ratio, "1080p" if self.info.name == "byteplus" else "720p")

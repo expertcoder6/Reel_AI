@@ -21,6 +21,8 @@ from app.providers.video.magic_hour import MagicHourVideo
 SETTINGS = Settings(agnes_api_key="k", agnes_video_model="agnes-video-2.5-flash", byteplus_api_key="k",
                     byteplus_video_model="m", magic_hour_api_key="k", elevenlabs_api_key="k",
                     elevenlabs_voice_id="voice1", gemini_api_key="k", gemini_model="g", max_provider_retries=0)
+GEMINI_BRIEF = {"prompt": "test", "target_duration_seconds": 4,
+                "max_scene_duration_seconds": 12, "max_scenes": 20}
 REQUEST = VideoRequest("a cup", 5.2, "16:9", "720p")
 
 
@@ -176,6 +178,23 @@ def test_magic_hour_video_estimates_and_submits_ltx_at_480p():
     assert provider.poll("p-video").result_url == "https://cdn.test/video.mp4"
 
 
+
+def test_magic_hour_native_audio_can_be_disabled_for_elevenlabs_narration():
+    log = []
+
+    def handler(request):
+        if request.url.path == "/v1/estimate/video":
+            return httpx.Response(200, json={"estimated_credits": 120})
+        return httpx.Response(200, json={"id": "p-silent"})
+
+    provider = MagicHourVideo(SETTINGS, transport(handler, log))
+    request = VideoRequest("a scene", 5, "16:9", "480p", idempotency_key="scene-1",
+                           generate_audio=False)
+    assert provider.estimate_credits(request) == 120
+    assert provider.submit(request) == "p-silent"
+    assert log[0].url.params["audio"] == "false"
+    assert json.loads(log[1].content)["audio"] is False
+
 def test_magic_hour_video_rejects_missing_idempotency_key():
     provider = MagicHourVideo(SETTINGS, transport(lambda request: httpx.Response(200, json={"id": "p"}), []))
     with pytest.raises(AppError) as error:
@@ -192,6 +211,47 @@ def test_magic_hour_video_rejects_undocumented_task_status():
         provider.poll("p-video")
     assert error.value.code == "PROVIDER_BAD_RESPONSE"
 
+
+
+def test_magic_hour_lip_sync_uploads_exact_audio_and_uses_documented_request(tmp_path):
+    log = []
+    def handler(request):
+        log.append(request)
+        if request.url.path == "/v1/files/upload-urls":
+            return httpx.Response(200, json={"items": [
+                {"upload_url": "https://up.test/video", "file_path": "api-assets/v.mp4"},
+                {"upload_url": "https://up.test/audio", "file_path": "api-assets/a.mp3"},
+            ]})
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if request.url.path == "/v1/lip-sync":
+            return httpx.Response(200, json={"id": "lip-sync-1"})
+        raise AssertionError(f"Unexpected mocked request: {request.method} {request.url}")
+
+    video, audio = tmp_path / "scene.mp4", tmp_path / "narration.mp3"
+    video.write_bytes(b"mock-video")
+    audio.write_bytes(b"mock-elevenlabs-audio")
+    settings = SETTINGS.model_copy(update={"magic_hour_lip_sync_credits_per_frame": None})
+    provider = MagicHourAvatar(settings, transport(handler, log))
+    assert provider.estimate_lip_sync_credits(5) == 60
+    task_id = provider.submit_lip_sync(video, audio, 5, "scene-lipsync-v1")
+    request = next(r for r in log if r.url.path == "/v1/lip-sync")
+    body = json.loads(request.content)
+    assert task_id == "lip-sync-1"
+    assert request.headers["Idempotency-Key"] == "scene-lipsync-v1"
+    assert body == {"start_seconds": 0, "end_seconds": 5, "max_fps_limit": 12,
+                    "assets": {"audio_file_path": "api-assets/a.mp3",
+                               "video_source": "file", "video_file_path": "api-assets/v.mp4"},
+                    "style": {"generation_mode": "lite"}}
+
+
+def test_magic_hour_lip_sync_cost_uses_published_lite_rate_and_allows_override():
+    published = MagicHourAvatar(SETTINGS.model_copy(update={
+        "magic_hour_lip_sync_credits_per_frame": None}), transport(lambda _: httpx.Response(500), []))
+    assert published.estimate_lip_sync_credits(5, max_fps=12) == 60
+    configured = SETTINGS.model_copy(update={"magic_hour_lip_sync_credits_per_frame": 1.5})
+    provider = MagicHourAvatar(configured, transport(lambda _: httpx.Response(500), []))
+    assert provider.estimate_lip_sync_credits(5, max_fps=12) == 90
 
 def test_magic_hour_avatar_rejects_undocumented_task_status():
     provider = MagicHourAvatar(
@@ -228,12 +288,34 @@ def test_elevenlabs_writes_audio(tmp_path):
     assert log[0].url.path == "/v1/text-to-speech/voice1" and log[0].headers["xi-api-key"] == "k"
 
 
+@pytest.mark.parametrize(("model", "characters", "expected"), [
+    ("eleven_multilingual_v2", 17, 17),
+    ("eleven_v3", 17, 17),
+    ("eleven_flash_v2_5", 17, 8.5),
+    ("eleven_turbo_v2_5", 17, 8.5),
+])
+def test_elevenlabs_credit_estimate_uses_published_model_rate(model, characters, expected):
+    settings = SETTINGS.model_copy(update={"elevenlabs_model": model})
+    provider = ElevenLabsSpeech(settings, transport=transport(lambda _: httpx.Response(500), []))
+    assert provider.estimate_credits(characters) == expected
+
+
+def test_elevenlabs_unknown_model_cost_stays_unknown_and_custom_rate_is_explicit():
+    unknown = SETTINGS.model_copy(update={"elevenlabs_model": "custom-model"})
+    provider = ElevenLabsSpeech(unknown, transport=transport(lambda _: httpx.Response(500), []))
+    assert provider.estimate_credits(100) is None
+
+    configured = unknown.model_copy(update={"elevenlabs_credits_per_character": 0.75})
+    provider = ElevenLabsSpeech(configured, transport=transport(lambda _: httpx.Response(500), []))
+    assert provider.estimate_credits(100) == 75
+
+
 @pytest.mark.parametrize("text", ["not json", '{"title": "x"}', "[]"])
 def test_gemini_rejects_bad_output(text):
-    reply = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+    reply = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}]}
     provider = GeminiLLM(SETTINGS, transport(lambda r: httpx.Response(200, json=reply), []))
     with pytest.raises(AppError) as error:
-        provider.generate_storyboard({"prompt": "p"})
+        provider.generate_storyboard(GEMINI_BRIEF)
     assert error.value.code == "PROVIDER_BAD_RESPONSE"
 
 
@@ -244,10 +326,160 @@ def gemini_reply():
         "video_type": "cinematic",
         "language": "English",
         "target_duration_seconds": 4,
-        "scenes": [{"scene_number": 1, "scene_type": "cinematic", "duration_seconds": 4,
+        "scenes": [{"scene_id": "not-a-persistent-id", "scene_number": 1,
+                    "scene_type": "cinematic", "duration_seconds": 4,
                     "visual_prompt": "A quiet sunrise", "voiceover_text": "Good morning."}],
     }
-    return {"candidates": [{"content": {"parts": [{"text": json.dumps(board)}]}}]}
+    return {"responseId": "mock-response", "modelVersion": "mock-model",
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 20,
+                               "totalTokenCount": 30},
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(board)}]}}]}
+
+
+def test_gemini_valid_response_uses_structured_schema_and_sanitized_diagnostics():
+    log = []
+    settings = SETTINGS.model_copy(update={"gemini_model": "gemini-3.8-flash"})
+    provider = GeminiLLM(settings, transport(lambda r: httpx.Response(200, json=gemini_reply()), log))
+    board = provider.generate_storyboard({**GEMINI_BRIEF, "prompt": "safe brief"})
+    body = json.loads(log[0].content)
+    schema = body["generationConfig"]["responseJsonSchema"]
+    assert board.title == "A test"
+    assert len(board.scenes[0].scene_id) == 36
+    assert body["generationConfig"]["responseMimeType"] == "application/json"
+    assert "title" in schema["properties"]
+    assert "title" in schema["required"]
+    assert "scene_id" not in schema["$defs"]["StoryboardScene"]["properties"]
+    assert "required" in schema and "properties" in schema
+    assert "JSON Schema" not in body["contents"][0]["parts"][0]["text"]
+    assert body["generationConfig"]["maxOutputTokens"] == 2048
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+
+
+@pytest.mark.parametrize(("duration", "scene_count", "token_limit"), [
+    (5, 1, 2048), (15, 3, 2560), (30, 5, 3584), (60, 10, 6144),
+])
+def test_gemini_duration_scaled_storyboard_planning_is_bounded_and_complete(
+        duration, scene_count, token_limit):
+    log = []
+    scene_duration = duration / scene_count
+    board = {"title": "Continuity test", "concept": "A short arc", "video_type": "cinematic",
+             "language": "English", "target_duration_seconds": duration,
+             "character_sheet": "A person in a blue jacket, same appearance in each shot.",
+             "scenes": [{"scene_number": n, "scene_type": "cinematic",
+                         "duration_seconds": scene_duration,
+                         "visual_prompt": f"Same person continues the action in shot {n}.",
+                         "camera_framing": "Medium shot, eye-level",
+                         "character_action": "Turns, gestures toward the horizon.",
+                         "facial_expression": "Quiet determination",
+                         "voiceover_text": f"The story continues in scene {n}."}
+                        for n in range(1, scene_count + 1)]}
+
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"gemini_model": "gemini-3.8-flash"}),
+        transport(lambda _: httpx.Response(200, json={
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": json.dumps(board)}]}}]}), log))
+    brief = {**GEMINI_BRIEF, "target_duration_seconds": duration}
+
+    result = provider.generate_storyboard(brief)
+
+    request = json.loads(log[0].content)
+    config = request["generationConfig"]
+    prompt = request["contents"][0]["parts"][0]["text"]
+    assert len(result.scenes) == scene_count
+    assert sum(scene.duration_seconds for scene in result.scenes) == duration
+    assert config["maxOutputTokens"] == token_limit
+    assert config["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert f'"preferred_scene_count":{scene_count}' in prompt
+    system = request["systemInstruction"]["parts"][0]["text"]
+    for quality_instruction in ("chronological continuity", "character_action", "facial_expression",
+                                "camera_framing", "dialogue"):
+        assert quality_instruction in system
+
+
+def test_gemini_schema_builder_preserves_property_names_and_checks_every_required_field():
+    from app.schemas.storyboard import Storyboard
+
+    schema = GeminiLLM._response_schema(Storyboard.model_json_schema())
+    assert "title" in schema["properties"] and "title" in schema["required"]
+    assert "scene_number" in schema["$defs"]["StoryboardScene"]["properties"]
+    assert set(schema["$defs"]["StoryboardScene"]["required"]).issubset(
+        schema["$defs"]["StoryboardScene"]["properties"])
+    with pytest.raises(AppError, match="schema is invalid") as error:
+        GeminiLLM._response_schema({"type": "object", "properties": {}, "required": ["title"]})
+    assert error.value.details["missing_properties"] == ["title"]
+
+
+def test_gemini_exact_top_level_title_schema_400_fails_once_with_provider_diagnostic():
+    log = []
+    provider = GeminiLLM(
+        SETTINGS.model_copy(update={"max_provider_retries": 2}),
+        transport(lambda _: httpx.Response(400, json={"error": {
+            "message": "schema at top-level requires unspecified property 'title'"}}), log))
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard(GEMINI_BRIEF)
+    assert len(log) == 1
+    assert error.value.details["http_status"] == 400
+    assert error.value.details["retry_attempts"] == 0
+    assert "requires unspecified property 'title'" in error.value.message
+
+
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({"candidates": [{"finishReason": "STOP", "content": {"parts": []}}]}, "empty_content"),
+    ({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{"}]}}]}, "invalid_json"),
+    ({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "{\"scenes\":"}]}}]},
+     "output_truncated"),
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, "safety_blocked"),
+])
+def test_gemini_response_failures_are_explicit_and_do_not_leak_content(reply, reason):
+    log = []
+    provider = GeminiLLM(SETTINGS, transport(lambda _: httpx.Response(200, json=reply), log))
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard({**GEMINI_BRIEF, "prompt": "private brief marker"})
+    assert error.value.details["gemini_diagnostics"]["reason"] == reason
+    assert len(log) == 1
+    assert "private brief marker" not in json.dumps(error.value.details)
+
+
+def test_gemini_http_200_invalid_storyboard_has_meaningful_root_issue_and_no_retry():
+    reply = gemini_reply()
+    reply["candidates"][0]["content"]["parts"][0]["text"] = json.dumps({
+        "title": "A test", "video_type": "cinematic", "language": "English",
+        "target_duration_seconds": 4,
+        "scenes": [{"scene_number": 1, "scene_type": "presenter", "duration_seconds": 4,
+                    "visual_prompt": "A person speaks", "voiceover_text": "Hello."}],
+    })
+    log = []
+    provider = GeminiLLM(SETTINGS.model_copy(update={"max_provider_retries": 2}),
+                         transport(lambda _: httpx.Response(200, json=reply), log))
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard(GEMINI_BRIEF)
+    assert len(log) == 1
+    assert error.value.details["fields"] == ["$"]
+    assert error.value.details["validation_issues"][0]["message"]
+
+
+def test_gemini_missing_required_fields_identifies_field():
+    reply = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps({
+        "video_type": "cinematic", "language": "English", "target_duration_seconds": 4,
+        "scenes": [{"scene_type": "cinematic", "duration_seconds": 4,
+                    "visual_prompt": "A quiet sunrise"}],
+    })}]}}]}
+    provider = GeminiLLM(SETTINGS, transport(lambda _: httpx.Response(200, json=reply), []))
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard(GEMINI_BRIEF)
+    assert "title" in error.value.details["fields"]
+
+
+def test_gemini_validation_preserves_response_shape_diagnostics():
+    reply = gemini_reply()
+    reply["candidates"][0]["content"]["parts"][0]["text"] = json.dumps({"title": "incomplete"})
+    provider = GeminiLLM(SETTINGS, transport(lambda _: httpx.Response(200, json=reply), []))
+    with pytest.raises(AppError) as error:
+        provider.generate_storyboard(GEMINI_BRIEF)
+    assert error.value.details["gemini_diagnostics"]["candidate_count"] == 1
+    assert error.value.details["gemini_diagnostics"]["finish_reason"] == "STOP"
+    assert "incomplete" not in json.dumps(error.value.details["gemini_diagnostics"])
 
 
 def test_gemini_recovers_from_transient_503():
@@ -263,7 +495,7 @@ def test_gemini_recovers_from_transient_503():
     provider.http.sleep = sleeps.append
     provider.http.random_source = lambda: 0.5
 
-    board = provider.generate_storyboard({"prompt": "test"})
+    board = provider.generate_storyboard(GEMINI_BRIEF)
 
     assert board.title == "A test"
     assert len(log) == 2 and sleeps == [0.5]
@@ -282,7 +514,7 @@ def test_gemini_repeated_503_fails_after_bounded_retries():
     provider.http.random_source = lambda: 0.5
 
     with pytest.raises(AppError) as error:
-        provider.generate_storyboard({"prompt": "test"})
+        provider.generate_storyboard(GEMINI_BRIEF)
 
     assert len(log) == 3 and sleeps == [0.5, 1.0]
     assert error.value.code == "PROVIDER_UNAVAILABLE"
@@ -294,10 +526,11 @@ def test_gemini_repeated_503_fails_after_bounded_retries():
     assert final_attempt["response_metadata"]["headers"]["x-goog-request-id"] == "google-request-503"
 
 
-@pytest.mark.parametrize("timeout_type", [
-    httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout,
+@pytest.mark.parametrize(("timeout_type", "expected_calls", "retryable"), [
+    (httpx.ConnectTimeout, 3, True), (httpx.ReadTimeout, 1, False),
+    (httpx.WriteTimeout, 1, False), (httpx.PoolTimeout, 3, True),
 ])
-def test_gemini_timeout_diagnostics_capture_each_timeout_type(timeout_type):
+def test_gemini_timeout_diagnostics_capture_each_timeout_type(timeout_type, expected_calls, retryable):
     log = []
 
     def handler(request):
@@ -311,15 +544,21 @@ def test_gemini_timeout_diagnostics_capture_each_timeout_type(timeout_type):
     provider.http.sleep = lambda _: None
 
     with pytest.raises(AppError) as error:
-        provider.generate_storyboard({"prompt": "test"})
+        provider.generate_storyboard(GEMINI_BRIEF)
 
     details = error.value.details
     attempts = details["attempt_diagnostics"]
     assert error.value.code == "PROVIDER_TIMEOUT"
     assert details["timeout_type"] == timeout_type.__name__
     assert details["http_status"] is None
-    assert details["retry_attempts"] == 2 and details["retry_status"] == "exhausted"
-    assert len(log) == len(attempts) == 3
+    assert details["retry_attempts"] == expected_calls - 1
+    assert error.value.retryable is retryable
+    assert len(log) == len(attempts) == expected_calls
+    if timeout_type in (httpx.ReadTimeout, httpx.WriteTimeout):
+        assert details["outcome_uncertain"] is True
+        assert details["retry_status"] == "outcome_uncertain"
+    else:
+        assert details["retry_status"] == "exhausted"
     assert len({attempt["correlation_id"] for attempt in attempts}) == 1
     assert all(attempt["timeout_type"] == timeout_type.__name__ for attempt in attempts)
     assert all(attempt["duration_ms"] >= 0 for attempt in attempts)
@@ -342,7 +581,7 @@ def test_gemini_honors_retry_after_for_rate_limits():
     provider.http.sleep = sleeps.append
     provider.http.random_source = lambda: 0.5
 
-    assert provider.generate_storyboard({"prompt": "test"}).title == "A test"
+    assert provider.generate_storyboard(GEMINI_BRIEF).title == "A test"
     assert len(log) == 2 and sleeps == [3.0]
 
 
@@ -358,7 +597,7 @@ def test_gemini_does_not_retry_permanent_errors(status, code, message):
     )
 
     with pytest.raises(AppError) as error:
-        provider.generate_storyboard({"prompt": "test"})
+        provider.generate_storyboard(GEMINI_BRIEF)
 
     assert len(log) == 1
     assert error.value.code == code
@@ -379,6 +618,7 @@ def test_error_classification(status, body, code):
 
 
 @pytest.mark.parametrize("method,status,calls", [("GET", 500, 3), ("POST", 500, 1), ("POST", 429, 3),
+                                                 ("POST", 402, 1),
                                                  ("GET", 401, 1)])
 def test_retry_policy_is_bounded_and_safe(method, status, calls):
     log = []

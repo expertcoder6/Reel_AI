@@ -28,11 +28,15 @@ function isGenerationApproval(value: unknown): value is GenerationApproval {
 
 export function Workspace({ projectId }: { projectId: string }) {
   const router = useRouter();
-  const [confirm, setConfirm] = useState<"cancel" | "delete" | "trial" | "generation" | null>(null);
+  const [confirm, setConfirm] = useState<"cancel" | "delete" | "trial" | "generation" | "lip_sync" | null>(null);
   const detail = useQuery({
     queryKey: ["project", projectId],
     queryFn: () => api<ProjectDetail>(`/projects/${projectId}`),
     refetchInterval: (q) => (isActive(q.state.data?.job?.status) ? 2500 : false),
+  });
+  const settings = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => api<{ magic_hour_lip_sync?: { available?: boolean } }>("/settings"),
   });
   const job = detail.data?.job;
   const pendingGeneration = job?.progress_metadata.pending_generation_approval;
@@ -53,6 +57,7 @@ export function Workspace({ projectId }: { projectId: string }) {
     () => post(`/jobs/${job!.id}/approve-generation`, { key: generation!.key }),
     "Generation approval accepted");
   const approveTrial = useAction(() => post(`/jobs/${job!.id}/approve-trial`), "One-time trial approved");
+  const approveLipSync = useAction(() => post(`/jobs/${job!.id}/approve-lip-sync`), "Lip Sync reviewed");
   const resumeDispatch = useAction(() => post(`/jobs/${job!.id}/resume`), "Job dispatch retried");
   const cancel = useAction(() => post(`/jobs/${job!.id}/cancel`), "Cancelled");
   const remove = useAction(async () => { await api(`/projects/${projectId}`, { method: "DELETE" }); router.push("/"); });
@@ -64,7 +69,8 @@ export function Workspace({ projectId }: { projectId: string }) {
     ? `${generation.total_duration_seconds.toFixed(1)} seconds`
     : "";
   const generationCredits = !generation || generation.estimated_credits === null
-    ? "Unknown"
+    ? `Unknown${generation?.estimated_credits_known_subtotal != null
+      ? ` (known subtotal: ${generation.estimated_credits_known_subtotal} credits)` : ""}`
     : `${generation.estimated_credits}${generation.estimated_credits_complete ? "" : "+ or more"} credits`;
 
   return (
@@ -80,6 +86,10 @@ export function Workspace({ projectId }: { projectId: string }) {
           {job?.status === "AWAITING_USER_APPROVAL" &&
             !["TRIAL_APPROVAL_REQUIRED", "GENERATION_APPROVAL_REQUIRED"].includes(job.error_code ?? "") &&
             <Button onClick={() => approvePaid.mutate()}>Approve paid generation</Button>}
+          {job?.status === "AWAITING_LIP_SYNC_REVIEW" &&
+            <Button disabled={approveLipSync.isPending} onClick={() => setConfirm("lip_sync")}>
+              Review Lip Sync and continue
+            </Button>}
           {isActive(job?.status) && job?.progress_metadata.queue_dispatch_pending === true &&
             <Button disabled={resumeDispatch.isPending} onClick={() => resumeDispatch.mutate()}>
               Retry job dispatch
@@ -124,24 +134,32 @@ export function Workspace({ projectId }: { projectId: string }) {
       {job && <JobProgress job={job} events={events.data ?? []} />}
       {job?.status === "AWAITING_STORYBOARD_APPROVAL" && (board.data
         ? <StoryboardEditor projectId={projectId} videoType={project.video_type} storyboard={board.data}
+            voiceId={project.voice_id}
+            lipSyncAvailable={settings.data?.magic_hour_lip_sync?.available === true}
             references={(assets.data ?? []).filter((a) => a.asset_type.endsWith("_image"))} />
         : <Loading />)}
       {job && !!scenes.data?.length && <SceneList scenes={scenes.data} job={job} assets={assets.data ?? []} />}
       <ConfirmDialog open={confirm !== null} onClose={() => setConfirm(null)}
         title={confirm === "delete" ? "Delete this project?"
           : confirm === "trial" ? "Approve one Agnes trial generation?"
+            : confirm === "lip_sync" ? "Approve reviewed Lip Sync scenes?"
             : confirm === "generation" ? "Approve generation for this job?" : "Cancel generation?"}
         body={confirm === "delete" ? "Its videos and files are removed permanently."
           : confirm === "trial" ? "This submits one 4-second Agnes video request. It may incur a charge, and this one-time approval cannot be reused or retried."
+            : confirm === "lip_sync"
+              ? "Review every Lip Sync preview against its exact dialogue. Check mouth timing, the complete final word, visible face suitability and the scene identity. The final MP4 will use the saved narration asset as its only dialogue track."
             : confirm === "generation"
               ? `${generation?.scene_count ?? 0} scenes · ${generationLength} · ${generationCredits}. This approves the planned operations for the complete job; new or higher-cost operations require fresh approval.`
               : "Tasks already sent to a provider may still run and be billed."}
         confirm={confirm === "delete" ? "Delete project"
           : confirm === "trial" ? "Approve one video"
+            : confirm === "lip_sync" ? "Approve review"
             : confirm === "generation" ? "Approve job generation" : "Cancel job"}
-        confirmDisabled={confirm === "generation" && approveGeneration.isPending}
+        confirmDisabled={(confirm === "generation" && approveGeneration.isPending)
+          || (confirm === "lip_sync" && approveLipSync.isPending)}
         onConfirm={() => {
           if (confirm === "trial") approveTrial.mutate();
+          else if (confirm === "lip_sync") approveLipSync.mutate();
           else if (confirm === "generation") approveGeneration.mutate();
           else if (confirm === "delete") remove.mutate();
           else cancel.mutate();

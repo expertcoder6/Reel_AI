@@ -31,7 +31,7 @@ class AgnesVideo(VideoProvider):
             base_url = base_url[:-3]
         self.http = ProviderHTTP("agnes", base_url,
                                  {"Authorization": f"Bearer {settings.agnes_api_key.get_secret_value()}"},
-                                 settings.provider_timeout_seconds, settings.max_provider_retries, transport)
+                                 settings.provider_http_timeout, settings.max_provider_retries, transport)
 
     def submit(self, request: VideoRequest) -> str:
         if request.resolution != "720p":

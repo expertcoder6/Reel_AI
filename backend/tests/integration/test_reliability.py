@@ -3,6 +3,7 @@ import json
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -80,6 +81,19 @@ def test_quota_pauses_without_fallback_and_retry_resumes(ctx, caplog):
     assert pipe.drive(job_id).status == S.COMPLETED
 
 
+def test_insufficient_credits_pause_without_automatic_resubmission(ctx):
+    video = ScriptedVideo(ctx, [AppError("INSUFFICIENT_CREDITS")])
+    _, job_id, pipe = approved(ctx, provider=video)
+
+    job = pipe.drive(job_id)
+
+    assert job.status == S.PAUSED_QUOTA
+    assert job.error_code == "INSUFFICIENT_CREDITS"
+    assert video.submissions == 1
+    assert len([call for call in ctx.repo.list(ProviderCall, job_id=job_id)
+                if call.operation == "submit" and call.provider == video.info.name]) == 1
+
+
 @pytest.mark.parametrize("billing", ["paid", ""])
 def test_paid_or_unconfirmed_billing_is_blocked_by_default(ctx, billing):
     video = ScriptedVideo(ctx, billing=billing, name="paid_video")
@@ -137,7 +151,7 @@ def test_one_job_approval_authorizes_all_magic_hour_scenes(ctx):
     board["scenes"] = [
         {**board["scenes"][0], "scene_number": 1, "scene_type": "cinematic",
          "duration_seconds": 2, "voiceover_text": ""},
-        {**board["scenes"][0], "scene_number": 2, "scene_type": "cinematic",
+        {**board["scenes"][0], "scene_id": str(uuid4()), "scene_number": 2, "scene_type": "cinematic",
          "duration_seconds": 3, "voiceover_text": ""},
     ]
     record = svc.save_storyboard(ctx, project.id, board)
@@ -203,6 +217,46 @@ def test_job_approval_includes_speech_and_reuses_durable_audio(ctx):
     assert speech.calls == 1
     assert ctx.repo.list(Asset, scene_id=scene.id, asset_type="narration")
 
+
+
+def test_elevenlabs_configuration_disables_magic_hour_native_audio_and_resume_reuses_narration(ctx):
+    class OfflineElevenLabs(MockSpeech):
+        def __init__(self):
+            super().__init__(ctx.ff)
+            self.info.name = "elevenlabs"
+            self.info.missing = []
+            self.calls = 0
+
+        def synthesize(self, text, language, voice_id, out):
+            self.calls += 1
+            super().synthesize(text, language, voice_id, out)
+
+    class RecordingVideo(MockVideo):
+        def __init__(self):
+            super().__init__(ctx.ff, ctx.tmp / "magic-hour-mock")
+            self.info.name = "magic_hour"
+            self.info.model = "ltx-2.5"
+            self.requests = []
+
+        def submit(self, request):
+            self.requests.append(request)
+            return super().submit(request)
+
+    speech, video = OfflineElevenLabs(), RecordingVideo()
+    ctx.providers._cache["speech"] = speech
+    ctx.providers._cache["video"] = video
+    project, job_id, pipe = approved(ctx)
+    assert pipe.drive(job_id).status == S.AWAITING_USER_APPROVAL
+    approve_pending_generation(ctx, job_id)
+    result = pipe.drive(job_id)
+    assert result.status == S.COMPLETED, result.error_message
+    assert video.requests and all(request.generate_audio is False for request in video.requests)
+    assert speech.calls == len(svc.project_scenes(ctx, project.id))
+
+    # Re-driving a completed job is a no-op: no TTS or video request is repeated.
+    assert pipe.drive(job_id).status == S.COMPLETED
+    assert speech.calls == len(svc.project_scenes(ctx, project.id))
+    assert len(video.requests) == len(svc.project_scenes(ctx, project.id))
 
 def test_ambiguous_speech_submission_cannot_be_retried(ctx):
     class TimeoutSpeech(MockSpeech):
@@ -278,18 +332,18 @@ def test_free_gemini_does_not_require_paid_approval(tmp_path):
     quota_service.authorize(ctx, job, provider)
 
 
-def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
+def test_gemini_transient_failure_history_manual_retry_resumes_script_stage(make_ctx):
     requests = []
     board = {
         "title": "Recovery test",
         "concept": "Test",
         "video_type": "cinematic",
         "language": "English",
-        "target_duration_seconds": 20,
+        "target_duration_seconds": 12,
         "scenes": [
-            {"scene_number": 1, "scene_type": "cinematic", "duration_seconds": 10,
+            {"scene_number": 1, "scene_type": "cinematic", "duration_seconds": 6,
              "visual_prompt": "A sunrise over the ocean", "voiceover_text": "The day begins."},
-            {"scene_number": 2, "scene_type": "cinematic", "duration_seconds": 10,
+            {"scene_number": 2, "scene_type": "cinematic", "duration_seconds": 6,
              "visual_prompt": "A bright morning sky", "voiceover_text": "A new start."},
         ],
     }
@@ -297,8 +351,13 @@ def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
     def handler(request):
         requests.append(request)
         if len(requests) <= 3:
-            raise httpx.ReadTimeout("simulated Gemini read timeout", request=request)
+            return httpx.Response(503, headers={"x-goog-request-id": f"temporary-{len(requests)}"},
+                                  json={"error": {"message": "high demand"}})
         return httpx.Response(200, json={
+            "responseId": "persisted-response-id",
+            "modelVersion": "gemini-test-version",
+            "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 120,
+                              "thoughtsTokenCount": 12, "totalTokenCount": 162},
             "candidates": [{"content": {"parts": [{"text": json.dumps(board)}]}}],
         })
 
@@ -309,21 +368,22 @@ def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
     provider.http.sleep = lambda _: None
     provider.http.random_source = lambda: 0.5
     ctx.providers._cache["llm"] = provider
-    project, job = svc.create_project(ctx, ProjectCreate(title="Recovery", prompt="A test"))
+    project, job = svc.create_project(ctx, ProjectCreate(title="Recovery", prompt="A test",
+                                                         target_duration=12))
     pipeline = Pipeline(ctx)
 
     failed = pipeline.drive(job.id)
 
     assert failed.status == S.FAILED
-    assert failed.error_code == "PROVIDER_TIMEOUT" and failed.error_retryable
-    assert "ReadTimeout" in failed.error_message
+    assert failed.error_code == "PROVIDER_UNAVAILABLE" and failed.error_retryable
+    assert "HTTP 503" in failed.error_message
     failure_event = next(event for event in reversed(ctx.repo.list(JobEvent, job_id=job.id))
                          if event.to_status == S.FAILED)
     assert failure_event.from_status == S.SCRIPT_GENERATING
     assert failure_event.metadata_json["retry_attempts"] == 2
     attempts = failure_event.metadata_json["attempt_diagnostics"]
     assert len(attempts) == 3
-    assert all(attempt["timeout_type"] == "ReadTimeout" for attempt in attempts)
+    assert all(attempt["http_status"] == 503 for attempt in attempts)
     assert all(attempt["duration_ms"] >= 0 for attempt in attempts)
     assert len({attempt["correlation_id"] for attempt in attempts}) == 1
     failed_call = ctx.repo.list(ProviderCall, job_id=job.id)[-1]
@@ -343,9 +403,58 @@ def test_gemini_failure_history_manual_retry_resumes_script_stage(make_ctx):
     assert result.status == S.AWAITING_STORYBOARD_APPROVAL
     assert len(requests) == 4
     assert len(ctx.repo.list(StoryboardRecord, project_id=project.id)) == 1
+    # Redelivery after the persisted storyboard checkpoint does not call Gemini again.
+    assert pipeline.drive(job.id).status == S.AWAITING_STORYBOARD_APPROVAL
+    assert len(requests) == 4
     successful_call = ctx.repo.list(ProviderCall, job_id=job.id)[-1]
     assert successful_call.request_metadata["correlation_id"] != attempts[0]["correlation_id"]
+    assert successful_call.request_metadata["target_duration_seconds"] == 12
+    assert successful_call.request_metadata["planned_scene_count"] == 2
+    assert successful_call.request_metadata["prompt_chars"] > 0
+    assert successful_call.response_metadata["gemini_diagnostics"]["usage"]["totalTokenCount"] == 162
+    assert successful_call.response_metadata["gemini_diagnostics"]["response_id"] == "persisted-response-id"
     assert successful_call.response_metadata["attempt_diagnostics"][-1]["retry_status"] == "succeeded"
+
+
+def test_gemini_storyboard_checkpoint_survives_worker_failure_without_regeneration(make_ctx, monkeypatch):
+    requests = []
+    board = {
+        "title": "Checkpoint test", "concept": "One scene", "video_type": "cinematic",
+        "language": "English", "target_duration_seconds": 5,
+        "scenes": [{"scene_number": 1, "scene_type": "cinematic", "duration_seconds": 5,
+                    "visual_prompt": "A sunrise over the ocean", "voiceover_text": "The day begins."}],
+    }
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(board)}]}}]})
+
+    ctx = make_ctx(llm_provider="gemini", gemini_api_key="offline-test-key",
+                   gemini_model="gemini-3.8-flash", gemini_billing="free")
+    provider = GeminiLLM(ctx.settings, transport=httpx.MockTransport(handler))
+    ctx.providers._cache["llm"] = provider
+    project, job = svc.create_project(ctx, ProjectCreate(
+        title="Checkpoint", prompt="A test", target_duration=5))
+    pipeline = Pipeline(ctx)
+    check_limits = svc._check_limits
+
+    def fail_after_checkpoint(*_args, **_kwargs):
+        raise AppError("INTERNAL_ERROR")
+
+    monkeypatch.setattr(svc, "_check_limits", fail_after_checkpoint)
+    failed = pipeline.drive(job.id)
+    assert failed.status == S.FAILED
+    assert len(requests) == 1
+    assert len(ctx.repo.list(StoryboardRecord, project_id=project.id)) == 1
+
+    monkeypatch.setattr(svc, "_check_limits", check_limits)
+    svc.retry_job(ctx, job.id)
+    resumed = pipeline.drive(job.id)
+
+    assert resumed.status == S.AWAITING_STORYBOARD_APPROVAL
+    assert len(requests) == 1
+    assert len(ctx.repo.list(StoryboardRecord, project_id=project.id)) == 1
 
 
 def awaiting_agnes_trial(make_ctx, submit_errors=(), context=None):

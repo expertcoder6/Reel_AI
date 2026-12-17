@@ -1,17 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateForm } from "@/components/projects/create-form";
 import { ProjectList } from "@/components/projects/project-list";
 import { JobProgress } from "@/components/scenes/job-progress";
 import { SceneList } from "@/components/scenes/scene-list";
 import { StoryboardEditor } from "@/components/storyboard/storyboard-editor";
+import { ToastProvider } from "@/components/ui/toast";
 import { FinalVideo } from "@/components/video/final-video";
 import { Workspace } from "@/components/projects/workspace";
 import { projectDefaults, projectSchema } from "@/lib/validations";
 import type { Asset, Job, ProviderRow } from "@/types";
 
+beforeEach(() => vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const wrap = (node: ReactNode) => render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{node}</QueryClientProvider>);
@@ -114,6 +116,55 @@ describe("workspace", () => {
     expect(save.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText("Visual prompt"), { target: { value: "two cups" } });
     expect(save.disabled).toBe(false);
+  });
+  it("shows a lip-sync dialogue error inline and de-duplicates repeated save/approval toasts", async () => {
+    const scene = { scene_id: "scene-five", scene_number: 5, scene_type: "cinematic" as const,
+      duration_seconds: 5, visual_prompt: "A person speaking", voiceover_text: "",
+      spoken_dialogue_text: "", speaker_visible: true, lip_sync_required: true };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: {
+      code: "VALIDATION_ERROR", message: "Scene 5: Value error, Scene 5: lip_sync_required needs spoken dialogue.",
+    } }), { status: 422 })));
+    wrap(<ToastProvider><StoryboardEditor projectId="p" videoType="cinematic" storyboard={{ version: 1,
+      content_json: { title: "T", concept: "", video_type: "cinematic", language: "English",
+        target_duration_seconds: 5, scenes: [scene] } }} /></ToastProvider>);
+
+    fireEvent.change(screen.getByLabelText("Visual prompt"), { target: { value: "A person speaks" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByText("Lip-sync requires non-empty spoken dialogue for this visible character.");
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Approve storyboard" }));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect((screen.getByRole("button", { name: "Approve storyboard" }) as HTMLButtonElement).disabled).toBe(false));
+    });
+    await vi.waitFor(() => expect(document.querySelectorAll(".bg-red-600")).toHaveLength(1));
+    expect(screen.getAllByRole("alert")).toHaveLength(2); // one inline message and one toast
+  });
+  it("validates empty dialogue on blur and clears the inline error after a successful save", async () => {
+    let fail = true;
+    vi.stubGlobal("fetch", vi.fn(async () => fail
+      ? new Response(JSON.stringify({ error: { code: "VALIDATION_ERROR",
+        message: "Scene 1: lip_sync_required needs spoken dialogue." } }), { status: 422 })
+      : new Response(JSON.stringify({ version: 2 }), { status: 200 })));
+    const scene = { scene_number: 1, scene_type: "cinematic" as const, duration_seconds: 5,
+      visual_prompt: "A person speaking", voiceover_text: "", spoken_dialogue_text: "",
+      speaker_visible: true, lip_sync_required: true };
+    wrap(<ToastProvider><StoryboardEditor projectId="p" videoType="cinematic" storyboard={{ version: 1,
+      content_json: { title: "T", concept: "", video_type: "cinematic", language: "English",
+        target_duration_seconds: 5, scenes: [scene] } }} /></ToastProvider>);
+
+    const dialogue = screen.getByLabelText("Visible character dialogue");
+    fireEvent.blur(dialogue);
+    expect(await screen.findByText("Lip-sync requires non-empty spoken dialogue for this visible character.")).toBeTruthy();
+    fireEvent.change(dialogue, { target: { value: "Hello there." } });
+    fireEvent.change(screen.getByLabelText("Visual prompt"), { target: { value: "Updated visual" } });
+    fail = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByText("Storyboard saved");
+    });
+    expect(screen.queryByText("Lip-sync requires non-empty spoken dialogue for this visible character.")).toBeNull();
   });
   it("renders the video preview", () => {
     const asset = { id: "a1", width: 1280, height: 720, duration: 5, file_size: 1000, provider: "ffmpeg" } as Asset;

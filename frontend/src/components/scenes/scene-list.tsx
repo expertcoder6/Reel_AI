@@ -18,6 +18,7 @@ function SceneCard({ scene, job, assets }: { scene: Scene; job: Job; assets: Ass
     setEditing(false);
   }, "Saved. Choose Regenerate to rebuild the video.");
   const clip = assets.filter((a) => a.scene_id === scene.id && a.asset_type === "scene_clip").at(-1);
+  const lipSyncClip = assets.filter((a) => a.scene_id === scene.id && a.asset_type === "lip_sync_video").at(-1);
   const voice = assets.filter((a) => a.scene_id === scene.id && a.asset_type === "narration").at(-1);
   const approvalPending = job.status === "AWAITING_USER_APPROVAL";
   const unsafeToRegenerate = scene.error_code === "SUBMISSION_UNCERTAIN"
@@ -31,6 +32,11 @@ function SceneCard({ scene, job, assets }: { scene: Scene; job: Job; assets: Ass
         <Badge status={scene.status} />
       </div>
       {clip && <video controls preload="metadata" className="max-h-56 w-full rounded-lg bg-black" src={assetUrl(clip.id, true)} />}
+      {lipSyncClip && <div className="space-y-1">
+        <p className="text-xs font-medium">Lip Sync output · review mouth timing and the final spoken word</p>
+        <video controls preload="metadata" className="max-h-56 w-full rounded-lg bg-black"
+          src={assetUrl(lipSyncClip.id, true)} />
+      </div>}
       {clip && (
         <p className="text-xs text-slate-500">
           Video source: {clip.provider} · {clip.width && clip.height ? `${clip.width}x${clip.height}` : "dimensions unavailable"}
@@ -38,6 +44,10 @@ function SceneCard({ scene, job, assets }: { scene: Scene; job: Job; assets: Ass
         </p>
       )}
       {voice && <audio controls className="w-full" src={assetUrl(voice.id, true)} />}
+      <p className="text-xs text-slate-500">
+        {scene.speaker_visible ? "Visible speaker" : "Narration over scene"} ·
+        {scene.lip_sync_required ? " Dedicated Lip Sync required" : " no dedicated Lip Sync operation"}
+      </p>
       {editing ? (
         <>
           <Field title="Visual prompt"><Textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} /></Field>

@@ -13,6 +13,7 @@ export interface GenerationApproval {
   scene_count: number;
   resolution: string | null;
   estimated_credits: number | null;
+  estimated_credits_known_subtotal?: number | null;
   estimated_credits_complete: boolean;
   unestimated_operations: { provider: string; operation: string; scene_number: number }[];
   operations: {
@@ -24,6 +25,7 @@ export interface GenerationApproval {
 export interface Project {
   id: string; title: string; prompt: string; video_type: VideoType; status: string;
   target_duration: number; aspect_ratio: string; resolution: string; language: string; style: string;
+  voice_id?: string;
   created_at: string;
 }
 export interface Asset {
@@ -34,8 +36,11 @@ export interface Asset {
 export interface ProjectDetail { project: Project; job: Job | null; final_asset: Asset | null }
 export interface ProjectPage { items: ProjectDetail[]; total: number }
 export interface StoryboardScene {
-  scene_number: number; scene_type: "cinematic" | "presenter"; duration_seconds: number;
-  visual_prompt: string; voiceover_text: string; [key: string]: unknown;
+  scene_id?: string; scene_number: number; scene_type: "cinematic" | "presenter"; duration_seconds: number;
+  visual_prompt: string; voiceover_text: string; spoken_dialogue_text?: string;
+  camera_movement?: string; camera_framing?: string;
+  character_id?: string; character_action?: string; facial_expression?: string;
+  speaker_visible?: boolean; lip_sync_required?: boolean; [key: string]: unknown;
 }
 export interface Storyboard {
   version: number;
@@ -47,6 +52,8 @@ export interface Storyboard {
 export interface Scene {
   id: string; scene_number: number; scene_type: "cinematic" | "presenter"; duration: number;
   visual_prompt: string; narration_text: string; status: string; provider_name: string | null;
+  camera_framing?: string; character_id?: string; character_action?: string; facial_expression?: string;
+  speaker_visible?: boolean; lip_sync_required?: boolean;
   error_code: string | null; error_message: string | null;
 }
 export interface JobEvent {

@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.agents.pipeline import Pipeline  # noqa: E402
 from app.api import deps  # noqa: E402
 from app.main import app  # noqa: E402
-from app.schemas.records import Job, Scene  # noqa: E402
+from app.schemas.project import ProjectCreate  # noqa: E402
+from app.schemas.records import Job, Scene, StoryboardRecord  # noqa: E402
 from app.schemas.states import JobStatus as S  # noqa: E402
 from app.services import project_service as svc  # noqa: E402
 
@@ -185,3 +186,76 @@ def test_uncertain_job_retry_route_does_not_dispatch(client, ctx, monkeypatch):
     assert response.json()["error"]["retryable"] is False
     assert "provider dashboard" in response.json()["error"]["message"]
     assert dispatched == []
+
+
+def test_storyboard_save_reload_and_approval_preserve_dialogue(client, ctx, monkeypatch):
+    project, job = svc.create_project(ctx, ProjectCreate(title="t", prompt="p",
+                                                          target_duration=5, resolution="480p"))
+    project_id, job_id = project.id, job.id
+    assert Pipeline(ctx).drive(job_id).status == S.AWAITING_STORYBOARD_APPROVAL
+    monkeypatch.setattr(svc, "validate_lip_sync_capability", lambda *_: None)
+    initial = client.get(f"/api/v1/projects/{project_id}/storyboard").json()
+    content = initial["content_json"]
+    content["scenes"][0].update(speaker_visible=True, lip_sync_required=True,
+                                voiceover_text="",
+                                spoken_dialogue_text="Hello, camera.")
+    saved = client.patch(f"/api/v1/projects/{project_id}/storyboard", json={"content": content})
+    assert saved.status_code == 200
+    reloaded = client.get(f"/api/v1/projects/{project_id}/storyboard").json()
+    assert reloaded["content_json"]["scenes"][0]["spoken_dialogue_text"] == "Hello, camera."
+    assert reloaded["content_json"]["scenes"][0]["voiceover_text"] == ""
+
+    monkeypatch.setattr("app.api.v1.endpoints.storyboards.enqueue", lambda _: None)
+    approved = client.post(f"/api/v1/projects/{project_id}/storyboard/approve",
+                           json={"version": reloaded["version"]})
+    assert approved.status_code == 202
+    assert ctx.repo.get(Job, job_id).status == S.REFERENCE_GENERATING
+    scene = svc.project_scenes(ctx, project_id)[0]
+    assert scene.narration_text == "Hello, camera."
+    record = svc.latest_storyboard(ctx, project_id)
+    assert record.approved_at is not None
+
+
+def test_storyboard_error_names_scene_with_missing_dialogue(client, ctx):
+    project, job = svc.create_project(ctx, ProjectCreate(title="t", prompt="p",
+                                                          target_duration=5, resolution="480p"))
+    project_id, job_id = project.id, job.id
+    assert Pipeline(ctx).drive(job_id).status == S.AWAITING_STORYBOARD_APPROVAL
+    content = svc.latest_storyboard(ctx, project_id).content_json
+    content["scenes"][0].update(speaker_visible=True, lip_sync_required=True,
+                                voiceover_text="Voice-over only", spoken_dialogue_text="   ")
+    response = client.patch(f"/api/v1/projects/{project_id}/storyboard", json={"content": content})
+    assert response.status_code == 422
+    assert "Scene 1" in response.json()["error"]["message"]
+
+
+def test_lip_sync_rejects_competing_voiceover_and_dialogue(client, ctx):
+    project, job = svc.create_project(ctx, ProjectCreate(title="t", prompt="p",
+                                                          target_duration=5, resolution="480p"))
+    project_id, job_id = project.id, job.id
+    assert Pipeline(ctx).drive(job_id).status == S.AWAITING_STORYBOARD_APPROVAL
+    content = svc.latest_storyboard(ctx, project_id).content_json
+    content["scenes"][0].update(speaker_visible=True, lip_sync_required=True,
+                                voiceover_text="Another voice", spoken_dialogue_text="Hello")
+    response = client.patch(f"/api/v1/projects/{project_id}/storyboard", json={"content": content})
+    assert response.status_code == 422
+    assert "either spoken dialogue or voice-over" in response.json()["error"]["message"]
+
+
+def test_approval_rejects_invalid_persisted_dialogue_with_scene_error(client, ctx):
+    project, job = svc.create_project(ctx, ProjectCreate(title="t", prompt="p",
+                                                          target_duration=5, resolution="480p"))
+    assert Pipeline(ctx).drive(job.id).status == S.AWAITING_STORYBOARD_APPROVAL
+    record = svc.latest_storyboard(ctx, project.id)
+    content = record.content_json
+    content["scenes"][0].update(speaker_visible=True, lip_sync_required=True,
+                                spoken_dialogue_text="   ", voiceover_text="Voice-over only")
+    ctx.repo.update(StoryboardRecord, record.id, content_json=content)
+
+    response = client.post(f"/api/v1/projects/{project.id}/storyboard/approve",
+                           json={"version": record.version})
+
+    assert response.status_code == 422
+    assert "Scene 1" in response.json()["error"]["message"]
+    assert ctx.repo.get(Job, job.id).status == S.AWAITING_STORYBOARD_APPROVAL
+    assert svc.project_scenes(ctx, project.id) == []

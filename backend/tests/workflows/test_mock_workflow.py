@@ -18,6 +18,7 @@ from app.providers.base import (
     VideoRequest,
 )
 from app.providers.http import download
+from app.providers.llm.gemini import GeminiLLM
 from app.providers.speech.elevenlabs import ElevenLabsSpeech
 from app.providers.video.magic_hour import MagicHourVideo
 from app.schemas.project import ProjectCreate, SceneUpdate
@@ -70,6 +71,159 @@ def test_full_mock_workflow_produces_playable_mp4(ctx, video_type, aspect):
     assert {"scene_clip", "narration", "subtitles", "storyboard", "metadata"} <= kinds
     states = [e.to_status for e in ctx.repo.list(JobEvent, job_id=job.id)]
     assert S.COMPOSING in states and states[-1] == S.COMPLETED
+
+
+@pytest.mark.parametrize(("duration", "scene_count"), [(5, 1), (30, 5)])
+def test_gemini_storyboard_mocked_full_workflow_supports_short_and_long_videos(
+        make_ctx, duration, scene_count):
+    """Use mocked Gemini HTTP and local mock media providers; no provider credits are spent."""
+    requests = []
+    board = {
+        "title": f"{duration}-second test", "concept": "A short story", "video_type": "cinematic",
+        "language": "English", "target_duration_seconds": duration,
+        "character_sheet": "The same person wears a blue jacket in every scene.",
+        "scenes": [{
+            "scene_number": number, "scene_type": "cinematic", "duration_seconds": duration / scene_count,
+            "visual_prompt": f"A person in a blue jacket continues the story in scene {number}.",
+            "character_id": "person-1", "character_action": "Walks toward the sunrise.",
+            "facial_expression": "Hopeful", "camera_framing": "Medium shot, eye level",
+            "voiceover_text": f"The story continues in scene {number}.",
+        } for number in range(1, scene_count + 1)],
+    }
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(board)}]}}]})
+
+    ctx = make_ctx(llm_provider="gemini", gemini_api_key="offline-test-key",
+                   gemini_model="gemini-3.8-flash", gemini_billing="free")
+    ctx.providers._cache["llm"] = GeminiLLM(ctx.settings, transport=httpx.MockTransport(handler))
+    project, job = make(ctx, video_type="cinematic", target_duration=duration, resolution="480p")
+    pipeline = Pipeline(ctx)
+
+    assert pipeline.drive(job.id).status == S.AWAITING_STORYBOARD_APPROVAL
+    assert len(requests) == 1
+    storyboard = svc.latest_storyboard(ctx, project.id)
+    assert len(storyboard.content_json["scenes"]) == scene_count
+    svc.approve_storyboard(ctx, project.id, storyboard.version)
+    completed = pipeline.drive(job.id)
+
+    assert completed.status == S.COMPLETED, completed.error_message
+    scenes = svc.project_scenes(ctx, project.id)
+    assert len(scenes) == scene_count
+    assert sum(scene.duration for scene in scenes) == pytest.approx(duration)
+    final = ctx.repo.list(Asset, project_id=project.id, asset_type="final_video")[-1]
+    ctx.ff.verify_decodes(ctx.storage.path(final.storage_key))
+    assert len(requests) == 1
+
+
+def test_mocked_magichour_video_elevenlabs_and_lipsync_workflow(make_ctx, tmp_path):
+    """Exercise the real adapters over a local transport; every provider request is mocked."""
+    from app.providers.avatar.magic_hour import MagicHourAvatar
+
+    requests = []
+    media = {}
+    env = {
+        "llm_provider": "mock", "video_provider": "magic_hour", "avatar_provider": "magic_hour",
+        "speech_provider": "elevenlabs", "magic_hour_api_key": "mock-mh-key",
+        "magic_hour_billing": "free", "enable_magic_hour_lip_sync": True,
+        "elevenlabs_api_key": "mock-el-key", "elevenlabs_voice_id": "voice123",
+        "elevenlabs_billing": "trial", "enable_paid_providers": False,
+    }
+    ctx = make_ctx(**env)
+
+    narration_path = tmp_path / "narration.mp3"
+    source_clip = tmp_path / "source.mp4"
+    sync_clip = tmp_path / "synced.mp4"
+    ctx.ff.run("-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+               "-c:a", "libmp3lame", str(narration_path))
+    narration_duration = ctx.ff.probe(narration_path).audio_duration
+    assert narration_duration is not None
+    ctx.ff.run("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=5",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source_clip))
+    ctx.ff.run("-f", "lavfi", "-i", f"testsrc2=s=640x360:r=24:d={narration_duration:.3f}",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", str(sync_clip))
+    media["https://output.test/video.mp4"] = source_clip.read_bytes()
+    media["https://output.test/lipsync.mp4"] = sync_clip.read_bytes()
+
+    def handler(request):
+        requests.append(request)
+        path = request.url.path
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if path == "/v1/estimate/video":
+            return httpx.Response(200, json={"estimated_credits": 120})
+        if path == "/v1/text-to-video":
+            return httpx.Response(200, json={"id": "video-task-1"})
+        if path == "/v1/files/upload-urls":
+            items = json.loads(request.content)["items"]
+            return httpx.Response(200, json={"items": [
+                {"upload_url": f"https://upload.test/{i}", "file_path": f"assets/{i}.{item['extension']}"}
+                for i, item in enumerate(items)
+            ]})
+        if path == "/v1/lip-sync":
+            return httpx.Response(200, json={"id": "lip-sync-task-1"})
+        if path == "/v1/text-to-speech/voice123":
+            return httpx.Response(200, content=narration_path.read_bytes())
+        if path.endswith("/video-task-1"):
+            return httpx.Response(200, json={"status": "complete", "credits_charged": 120,
+                                             "downloads": [{"url": "https://output.test/video.mp4"}]})
+        if path.endswith("/lip-sync-task-1"):
+            return httpx.Response(200, json={"status": "complete", "credits_charged": 24,
+                                             "downloads": [{"url": "https://output.test/lipsync.mp4"}]})
+        raise AssertionError(f"Unexpected mocked provider request: {request.method} {path}")
+
+    transport = httpx.MockTransport(handler)
+    ctx.providers._cache["video"] = MagicHourVideo(ctx.settings, transport=transport)
+    ctx.providers._cache["avatar"] = MagicHourAvatar(ctx.settings, transport=transport)
+    ctx.providers._cache["speech"] = ElevenLabsSpeech(ctx.settings, transport=transport)
+    ctx.download = lambda url, out, _max_bytes: Path(out).write_bytes(media[url])
+
+    project, job = make(ctx, video_type="cinematic", target_duration=5, resolution="480p")
+    pipe = Pipeline(ctx)
+    assert pipe.drive(job.id).status == S.AWAITING_STORYBOARD_APPROVAL
+    board = svc.latest_storyboard(ctx, project.id)
+    content = board.content_json
+    dialogue = "This is the visible character's exact dialogue."
+    content["scenes"][0].update(speaker_visible=True, lip_sync_required=True,
+                                voiceover_text="", spoken_dialogue_text=dialogue)
+    saved = svc.save_storyboard(ctx, project.id, content)
+    svc.approve_storyboard(ctx, project.id, saved.version)
+
+    pending = pipe.drive(job.id)
+    assert pending.status == S.AWAITING_USER_APPROVAL, (
+        pending.error_message, ctx.repo.list(JobEvent, job_id=job.id)[-1].metadata_json)
+    operations = pending.progress_metadata["pending_generation_approval"]["operations"]
+    assert [(item["provider"], item["operation"]) for item in operations] == [
+        ("magic_hour", "video"), ("elevenlabs", "speech"), ("magic_hour", "lip_sync")]
+    svc.approve_generation(ctx, job.id, pending.progress_metadata["pending_generation_approval"]["key"])
+    pending = pipe.drive(job.id)
+    assert pending.status == S.AWAITING_LIP_SYNC_REVIEW, pending.error_message
+    scene = svc.project_scenes(ctx, project.id)[0]
+    original = ctx.repo.list(Asset, scene_id=scene.id, asset_type="scene_clip")[-1]
+    narration = ctx.repo.list(Asset, scene_id=scene.id, asset_type="narration")[-1]
+    synchronized = ctx.repo.list(Asset, scene_id=scene.id, asset_type="lip_sync_video")[-1]
+    assert original.id == synchronized.metadata_json["video_asset_id"]
+    assert narration.id == synchronized.metadata_json["speech_asset_id"]
+    assert synchronized.metadata_json["final_audio_source"] == "canonical_narration_asset"
+    speech_request = next(r for r in requests if r.url.path == "/v1/text-to-speech/voice123")
+    assert json.loads(speech_request.content)["text"] == dialogue
+    assert len(ctx.repo.list(Asset, scene_id=scene.id, asset_type="scene_clip")) == 1
+    video_request = next(r for r in requests if r.url.path == "/v1/text-to-video")
+    assert json.loads(video_request.content)["audio"] is False
+    lipsync_request = next(r for r in requests if r.url.path == "/v1/lip-sync")
+    assert json.loads(lipsync_request.content)["assets"] == {
+        "audio_file_path": "assets/1.mp3", "video_source": "file", "video_file_path": "assets/0.mp4"}
+    assert len([r for r in requests if r.url.path == "/v1/lip-sync"]) == 1
+
+    svc.approve_lip_sync_review(ctx, job.id)
+    completed = pipe.drive(job.id)
+    assert completed.status == S.COMPLETED, completed.error_message
+    final = ctx.repo.list(Asset, project_id=project.id, asset_type="final_video")[-1]
+    info = ctx.ff.probe(ctx.storage.path(final.storage_key))
+    assert info.audio_stream_count == 1
+    assert info.duration == pytest.approx(5.3, abs=0.7)
 
 
 def test_uploaded_music_is_mixed_and_no_subtitles_option(ctx, tmp_path):
@@ -437,7 +591,7 @@ def test_presenter_uses_elevenlabs_audio_in_480p_talking_photo_and_saves_audio(c
     ctx.ff.verify_decodes(ctx.storage.path(final.storage_key))
 
 
-def test_composer_mixes_provider_audio_with_narration_and_music(ctx, tmp_path):
+def test_composer_uses_narration_instead_of_provider_audio_and_mixes_music_separately(ctx, tmp_path):
     def tone(path: Path, frequency: int):
         ctx.ff.run("-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=2",
                    "-c:a", "aac", str(path))
@@ -457,6 +611,13 @@ def test_composer_mixes_provider_audio_with_narration_and_music(ctx, tmp_path):
         output, work, CompositionOptions(320, 180, music=music, subtitles=False))
     info = ctx.ff.probe(output)
     assert info.has_video and info.has_audio and info.audio_codec == "aac"
+    assert info.audio_stream_count == 1
+    assert info.audio_duration is not None and info.audio_duration >= 2.0
+    assert ctx.composer.scene_length(
+        SceneInput(clip=clip, duration=1, narration=voice, keep_clip_audio=True)
+    ) >= ctx.ff.probe(voice).duration + 0.29
+    # Ensure the independent narration extends the picture and remains the only
+    # scene audio input even when provider audio is present on the source clip.
     ctx.ff.verify_decodes(output)
 
 

@@ -53,6 +53,7 @@ class VideoRequest:
     resolution: str
     reference_images: list[Path] = field(default_factory=list)
     idempotency_key: str = ""
+    generate_audio: bool = True
 
 
 @dataclass

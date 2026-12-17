@@ -4,10 +4,12 @@ from __future__ import annotations
 from app.container import Context
 from app.schemas.project import SettingsUpdate
 from app.schemas.records import AppSetting
+from app.services.project_service import lip_sync_configuration
 
 
 def read_settings(ctx: Context) -> dict:
     return {**ctx.runtime(),
+            "magic_hour_lip_sync": lip_sync_configuration(ctx),
             "enable_paid_providers": ctx.settings.enable_paid_providers,
             "require_paid_generation_approval": ctx.settings.require_paid_generation_approval,
             "allow_automatic_paid_fallback": False}

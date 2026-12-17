@@ -76,9 +76,15 @@ class Scene(Record):
     visual_prompt: str
     narration_text: str = ""
     camera_movement: str = ""
+    camera_framing: str = ""
     lighting: str = ""
     environment: str = ""
     characters: str = ""
+    character_id: str = ""
+    character_action: str = ""
+    facial_expression: str = ""
+    speaker_visible: bool = False
+    lip_sync_required: bool = False
     transition: str = "cut"
     status: str = "PENDING"
     provider_name: str | None = None
@@ -95,7 +101,7 @@ class Scene(Record):
 class Asset(Record):
     project_id: str
     scene_id: str | None = None
-    # reference_image | presenter_image | music | scene_clip | narration | subtitles |
+    # reference_image | presenter_image | music | scene_clip | lip_sync_video | narration | subtitles |
     # storyboard | metadata | final_video
     asset_type: str
     storage_key: str

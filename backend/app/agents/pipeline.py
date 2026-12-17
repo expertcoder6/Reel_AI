@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, timedelta
 from functools import partial
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from app.schemas.records import (
 )
 from app.schemas.states import STOPPED
 from app.schemas.states import JobStatus as S
+from app.schemas.storyboard import Storyboard
 from app.services import project_service, quota_service
 from app.services.asset_service import add_asset
 from app.services.job_service import JobInterrupted, note, transition
@@ -84,6 +85,7 @@ class Pipeline:
         except AppError as exc:
             self._stop(job_id, exc)
         except Exception as exc:  # keep the job recoverable; never leak the raw message
+            log.exception("Unhandled pipeline stage error", extra={"job_id": job_id, "stage": job.status})
             self._stop(job_id, AppError("INTERNAL_ERROR", details={"type": type(exc).__name__}))
         return None
 
@@ -130,12 +132,13 @@ class Pipeline:
     # ---- helpers ----------------------------------------------------------
 
     def _call(self, job: Job, provider: Provider, operation: str, fn, *, scene: Scene | None = None,
-              seconds: float = 0, count_call: bool = True, require_paid_approval: bool = True):
+              seconds: float = 0, count_call: bool = True, require_paid_approval: bool = True,
+              request_profile: dict | None = None):
         quota_service.authorize(self.ctx, job, provider, count_call=count_call,
                                 require_paid_approval=require_paid_approval)
         started, status, code = time.monotonic(), "succeeded", None
         http_attempts = []
-        request_metadata = {}
+        request_metadata = dict(request_profile or {})
         response_metadata = {}
 
         def record_attempt(event: dict) -> None:
@@ -167,6 +170,10 @@ class Pipeline:
         try:
             with observe_http_attempts(record_attempt):
                 result = fn()
+            if provider.info.name == "gemini" and hasattr(provider, "consume_response_diagnostics"):
+                diagnostics = provider.consume_response_diagnostics()
+                if diagnostics:
+                    response_metadata["gemini_diagnostics"] = diagnostics
             retries = [event for event in http_attempts if event["retry_status"] == "retrying"]
             if retries:
                 note(self.ctx, job.id,
@@ -179,6 +186,8 @@ class Pipeline:
             return result
         except AppError as exc:
             status, code = "failed", exc.code
+            if provider.info.name == "gemini" and exc.details.get("gemini_diagnostics"):
+                response_metadata["gemini_diagnostics"] = exc.details["gemini_diagnostics"]
             quota_service.record_failure(self.ctx, provider.info.name, exc)
             raise
         except BaseException:
@@ -187,7 +196,8 @@ class Pipeline:
         finally:
             self.ctx.repo.add(ProviderCall(
                 job_id=job.id, scene_id=scene.id if scene else None, provider=provider.info.name,
-                operation=operation, model=provider.info.model, status=status, error_code=code,
+                operation=operation, model=("lip-sync-lite" if operation == "lip_sync"
+                                            else provider.info.model), status=status, error_code=code,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 request_metadata=request_metadata, response_metadata=response_metadata,
                 estimated_cost=quota_service.estimate_cost(provider, seconds)))
@@ -199,6 +209,16 @@ class Pipeline:
 
     @staticmethod
     def _operation_attempt(scene: Scene, operation: str) -> int:
+        if operation == "speech":
+            # Dialogue audio is regenerated with a new scene generation. Keep the
+            # same identity when resuming this attempt, and assign a fresh identity
+            # after the scene has been reset for another generation.
+            return max(1, scene.attempts if scene.provider_task_id else scene.attempts + 1)
+        if operation == "lip_sync":
+            # Lip Sync output belongs to the corresponding video attempt. Before a
+            # regenerated video is submitted, plan its next attempt; after submit,
+            # keep using that same attempt while resuming the task.
+            return scene.attempts if scene.provider_task_id else scene.attempts + 1
         if operation in ("video", "talking_photo"):
             return scene.attempts if scene.submit_state == "submitting" else scene.attempts + 1
         return 1
@@ -206,12 +226,13 @@ class Pipeline:
     def _generation_entry(self, provider: Provider, operation: str, scene: Scene, *,
                           duration_seconds: float | None = None, resolution: str | None = None,
                           input_characters: int | None = None, request_fingerprint: str = "",
-                          estimated_credits: int | None = None) -> dict:
+                          estimated_credits: int | float | None = None) -> dict:
         attempt = self._operation_attempt(scene, operation)
         return {
             "operation_id": f"{provider.info.name}:{operation}:{scene.id}:{attempt}",
             "provider": provider.info.name,
-            "model": provider.info.model or "unspecified",
+            "model": ("lip-sync-lite" if operation == "lip_sync"
+                      else provider.info.model or "unspecified"),
             "billing": provider.info.billing,
             "operation": operation,
             "scene_id": scene.id,
@@ -245,8 +266,9 @@ class Pipeline:
         operations.update({entry["operation_id"]: entry for entry in new_operations})
         planned = list(operations.values())
         credits = [entry["estimated_credits"] for entry in planned
-                   if isinstance(entry.get("estimated_credits"), (int, float))]
+                   if isinstance(entry.get("estimated_credits"), int | float)]
         unknown = [entry for entry in planned if entry.get("estimated_credits") is None]
+        known_subtotal = sum(credits) if credits else None
         providers = []
         for entry in planned:
             provider_model = {"provider": entry["provider"], "model": entry["model"]}
@@ -262,7 +284,8 @@ class Pipeline:
             "resolution": project.resolution,
             "scene_count": len(scenes),
             "scene_number": new_operations[0].get("scene_number") if len(new_operations) == 1 else None,
-            "estimated_credits": sum(credits) if credits else None,
+            "estimated_credits": known_subtotal if not unknown else None,
+            "estimated_credits_known_subtotal": known_subtotal,
             "estimated_credits_complete": len(unknown) == 0,
             "unestimated_operations": [
                 {"provider": entry["provider"], "operation": entry["operation"],
@@ -337,16 +360,21 @@ class Pipeline:
             return
         estimate = operation.get("estimated_credits")
         if estimate is not None:
-            committed = 0.0
-            for entry in approval.get("operations", []):
-                if entry.get("operation_id") not in reserved:
-                    continue
-                actual = entry.get("actual_credits")
-                committed += actual if actual is not None else (entry.get("estimated_credits") or 0)
             budget = approval.get("approved_budget_credits", 0)
-            if committed + estimate > budget:
-                raise AppError("GENERATION_APPROVAL_REQUIRED",
-                               "The approved generation credit budget has been reached.")
+            if budget is not None:
+                committed = 0.0
+                for entry in approval.get("operations", []):
+                    if entry.get("operation_id") not in reserved:
+                        continue
+                    actual = entry.get("actual_credits")
+                    recorded = actual if actual is not None else entry.get("estimated_credits")
+                    if recorded is None:
+                        raise AppError("GENERATION_COST_UNKNOWN",
+                                       "Cannot enforce a credit budget while a reserved operation is unestimated.")
+                    committed += recorded
+                if committed + estimate > budget:
+                    raise AppError("GENERATION_APPROVAL_REQUIRED",
+                                   "The approved generation credit budget has been reached.")
         reserved.add(operation_id)
         self.ctx.repo.update(Job, job.id, progress_metadata={
             **current.progress_metadata,
@@ -410,23 +438,36 @@ class Pipeline:
                  "Do not include visible text, logos, or watermarks."]
         if character_sheet:
             parts.append(f"Recurring character sheet: {character_sheet}")
-        for label, value in (("Camera", scene.camera_movement), ("Lighting", scene.lighting),
-                             ("Environment", scene.environment), ("Characters", scene.characters)):
+        for label, value in (("Camera", scene.camera_movement), ("Camera framing", scene.camera_framing),
+                             ("Lighting", scene.lighting), ("Environment", scene.environment),
+                             ("Character ID", scene.character_id), ("Characters", scene.characters),
+                             ("Character action", scene.character_action),
+                             ("Facial expression", scene.facial_expression)):
             if value:
                 parts.append(f"{label}: {value}")
         return ". ".join(parts)
+
+    def _elevenlabs_selected(self) -> bool:
+        speech = self.ctx.providers.get("speech")
+        return speech is not None and speech.info.name == "elevenlabs"
+
+    def _elevenlabs_ready(self) -> bool:
+        speech = self.ctx.providers.get("speech")
+        return self._elevenlabs_selected() and not speech.info.missing
 
     def _video_request(self, project: Project, scene: Scene, provider: Provider,
                        character_sheet: str) -> tuple[VideoRequest, str]:
         reference = self._asset(project.id, "reference_image")
         refs = [self._path(reference)] if reference and provider.info.capabilities.reference_images else []
         resolution = "480p" if provider.info.name == "magic_hour" else project.resolution
+        elevenlabs_selected = self._elevenlabs_selected()
         request = VideoRequest(
             self._prompt(project, scene, character_sheet), scene.duration, project.aspect_ratio,
-            resolution, refs, idempotency_key=f"{scene.id}-{self._operation_attempt(scene, 'video')}")
+            resolution, refs, idempotency_key=f"{scene.id}-{self._operation_attempt(scene, 'video')}",
+            generate_audio=not elevenlabs_selected)
         fingerprint = self._fingerprint(
             request.prompt, request.duration, request.aspect_ratio, request.resolution,
-            [str(path) for path in request.reference_images])
+            request.generate_audio, [str(path) for path in request.reference_images])
         return request, fingerprint
 
     def _prepare_generation_approval(self, job: Job, project: Project, scenes: list[Scene],
@@ -444,15 +485,29 @@ class Pipeline:
             if scene.narration_text and not self._asset(project.id, "narration", scene.id):
                 provider = providers.get("speech")
                 if provider:
+                    speech_estimate = getattr(provider, "estimate_credits", None)
                     candidates.append((provider, "speech", scene, None, None, len(scene.narration_text),
                                        self._fingerprint(scene.narration_text, project.language,
-                                                         project.voice_id), None))
+                                                         project.voice_id),
+                                       partial(speech_estimate, len(scene.narration_text))
+                                       if callable(speech_estimate) else None))
             if scene.scene_type == "presenter" and not scene.provider_task_id:
                 provider = providers.get("avatar")
                 if provider:
                     candidates.append((provider, "talking_photo", scene, None, "480p", None,
                                        self._fingerprint(scene.narration_text, project.aspect_ratio,
                                                          project.resolution), None))
+            if (self.ctx.settings.enable_magic_hour_lip_sync and scene.lip_sync_required
+                    and not self._asset(project.id, "lip_sync_video", scene.id)):
+                provider = providers.get("avatar")
+                if (provider and provider.info.name == "magic_hour"
+                        and "lip_sync" in provider.info.capabilities.operations):
+                    estimate_lipsync = getattr(provider, "estimate_lip_sync_credits", None)
+                    candidates.append((provider, "lip_sync", scene, scene.duration, "480p", None,
+                                       self._fingerprint(scene.narration_text, project.aspect_ratio,
+                                                         project.resolution, "magic_hour_lip_sync_lite"),
+                                       partial(estimate_lipsync, scene.duration)
+                                       if estimate_lipsync else None))
 
         if needs_presenter_image:
             provider = providers["image"]
@@ -523,11 +578,29 @@ class Pipeline:
                  "min_scene_duration_seconds": min_scene_duration,
                  "max_scene_duration_seconds": max_scene_duration,
                  "whole_second_scene_durations": whole_second_durations}
-        board = self._call(job, llm, "storyboard", lambda: llm.generate_storyboard(brief))
+        # The generated board is a durable checkpoint. If a worker exits after
+        # Gemini returns but before the stage transition commits, reuse that
+        # response instead of paying for the same generation again. Older
+        # storyboards belong to earlier script jobs and are never checkpoints.
+        checkpoints = [record for record in self.ctx.repo.list(
+            StoryboardRecord, project_id=project.id)
+            if job.started_at is not None and record.created_at >= job.started_at]
+        checkpoint = max(checkpoints, key=lambda record: record.version) if checkpoints else None
+        if checkpoint:
+            board = Storyboard.model_validate(checkpoint.content_json)
+        else:
+            request_profile = (llm.storyboard_request_profile(brief)
+                               if hasattr(llm, "storyboard_request_profile") else {})
+            board = self._call(job, llm, "storyboard", lambda: llm.generate_storyboard(brief),
+                               request_profile=request_profile)
+            self._alive(job)
+            version = len(self.ctx.repo.list(StoryboardRecord, project_id=project.id)) + 1
+            checkpoint = self.ctx.repo.add(StoryboardRecord(
+                project_id=project.id, version=version, content_json=board.model_dump()))
         self._alive(job)
         if board.video_type != project.video_type:
             raise AppError("PROVIDER_BAD_RESPONSE", "The model changed the video type.")
-        project_service._check_limits(self.ctx, board)
+        project_service._check_limits(self.ctx, board, project.target_duration)
         if video_caps and any(
             not video_caps.min_duration <= scene.duration_seconds <= max_scene_duration
             for scene in board.scenes if scene.scene_type == "cinematic"
@@ -540,9 +613,6 @@ class Pipeline:
             for scene in board.scenes if scene.scene_type == "cinematic"
         ):
             raise AppError("PROVIDER_BAD_RESPONSE", "Agnes storyboard scene durations must be whole seconds.")
-        version = len(self.ctx.repo.list(StoryboardRecord, project_id=project.id)) + 1
-        self.ctx.repo.add(StoryboardRecord(project_id=project.id, version=version,
-                                           content_json=board.model_dump()))
         transition(self.ctx, job.id, S.AWAITING_STORYBOARD_APPROVAL, "Review the storyboard")
         if project.auto_approve:
             project_service.approve_storyboard(self.ctx, project.id)
@@ -552,6 +622,11 @@ class Pipeline:
         project = self.ctx.repo.get(Project, job.project_id)
         scenes = project_service.project_scenes(self.ctx, project.id)
         todo = [s for s in scenes if s.status != "COMPLETED"]
+        lip_sync_scenes = [s for s in todo if s.lip_sync_required]
+        if lip_sync_scenes:
+            board = Storyboard.model_validate(project_service.latest_storyboard(
+                self.ctx, project.id).content_json)
+            project_service.validate_lip_sync_capability(self.ctx, project, board)
         needed: list[tuple[str, Provider]] = []
         if any(s.scene_type == "cinematic" for s in todo):
             video = self.ctx.providers.get("video")
@@ -570,8 +645,13 @@ class Pipeline:
                 raise AppError("UNSUPPORTED_CAPABILITY", "Agnes video durations must be whole seconds.")
             needed.append(("video", video))
         presenter = any(s.scene_type == "presenter" for s in todo)
+        lip_sync_needed = bool(lip_sync_scenes)
+        avatar = self.ctx.providers.get("avatar") if presenter or lip_sync_needed else None
         if presenter:
-            needed.append(("avatar", self.ctx.providers.get("avatar")))
+            needed.append(("avatar", avatar))
+        elif (lip_sync_needed and avatar and avatar.info.name == "magic_hour"
+              and "lip_sync" in avatar.info.capabilities.operations):
+            needed.append(("avatar", avatar))
         if any(s.narration_text and not self._asset(project.id, "narration", s.id) for s in scenes):
             needed.append(("speech", self.ctx.providers.get("speech")))
         needs_presenter_image = presenter and not self._asset(project.id, "presenter_image")
@@ -676,10 +756,139 @@ class Pipeline:
             out.unlink()
             self._set_speech_submission(job.id, scene.id, None)
         note(self.ctx, job.id, "Narration ready", voice_done=len(scenes), voice_total=len(scenes))
-        transition(self.ctx, job.id, S.LIP_SYNC_GENERATING, "Generating presenter scenes")
+        transition(self.ctx, job.id, S.LIP_SYNC_GENERATING, "Synchronizing visible speakers")
+
+    def _set_lip_sync_state(self, job_id: str, scene_id: str, value: dict | None) -> None:
+        job = self.ctx.repo.get(Job, job_id)
+        tasks = dict(job.progress_metadata.get("lip_sync_tasks", {}))
+        if value is None:
+            tasks.pop(scene_id, None)
+        else:
+            tasks[scene_id] = value
+        self.ctx.repo.update(Job, job_id, progress_metadata={
+            **job.progress_metadata, "lip_sync_tasks": tasks})
+
+    def _lip_sync_cinematic_scenes(self, job: Job, project: Project) -> float | None:
+        ctx = self.ctx
+        scenes = [s for s in project_service.project_scenes(ctx, project.id) if s.lip_sync_required]
+        if not scenes:
+            return None
+        board = Storyboard.model_validate(project_service.latest_storyboard(ctx, project.id).content_json)
+        project_service.validate_lip_sync_capability(ctx, project, board)
+        avatar = ctx.providers.get("avatar")
+        for index, scene in enumerate(scenes, start=1):
+            self._alive(job)
+            note(ctx, job.id, f"Lip Sync {index} of {len(scenes)}",
+                 lip_sync_done=index - 1, lip_sync_total=len(scenes))
+            if self._asset(project.id, "lip_sync_video", scene.id):
+                continue
+            clip = self._need(project.id, "scene_clip", scene.id)
+            narration = self._need(project.id, "narration", scene.id)
+            video_info = ctx.ff.probe(self._path(clip))
+            speech_info = ctx.ff.probe(self._path(narration))
+            if not video_info.has_video or speech_info.audio_duration is None:
+                raise AppError("MEDIA_INVALID", "Lip Sync needs a valid video and narration audio input.")
+            if speech_info.audio_duration > video_info.duration + 0.1:
+                raise AppError("UNSUPPORTED_CAPABILITY",
+                               "The approved narration is longer than the generated video clip; increase the "
+                               "scene duration or shorten its dialogue before Lip Sync.")
+            if speech_info.audio_duration > 300:
+                raise AppError("UNSUPPORTED_CAPABILITY", "Magic Hour Lip Sync accepts at most 300 seconds of audio.")
+            self._approve_generation(
+                job, avatar, "lip_sync", scene, duration_seconds=scene.duration,
+                resolution="480p",
+                estimate=partial(avatar.estimate_lip_sync_credits, scene.duration),
+                request_fingerprint=self._fingerprint(
+                    scene.narration_text, project.aspect_ratio, project.resolution,
+                    "magic_hour_lip_sync_lite"))
+            current = ctx.repo.get(Job, job.id)
+            state = dict(current.progress_metadata.get("lip_sync_tasks", {})).get(scene.id)
+            if state and state.get("task_id"):
+                task_id = state["task_id"]
+            else:
+                attempt = self._operation_attempt(scene, "lip_sync")
+                key = (state or {}).get("idempotency_key") or f"{scene.id}-lip-sync-v{attempt}"
+                submitted_at = (state or {}).get("submitted_at")
+                if submitted_at:
+                    from datetime import datetime
+                    if (datetime.now(UTC) - datetime.fromisoformat(submitted_at)).total_seconds() > 86_400:
+                        raise AppError("SUBMISSION_UNCERTAIN",
+                                       "The Lip Sync submission key expired before its project ID was saved.")
+                self._set_lip_sync_state(job.id, scene.id, {
+                    "state": "submitting", "idempotency_key": key,
+                    "attempt": attempt,
+                    "submitted_at": submitted_at or utcnow().isoformat(),
+                    "speech_asset_id": narration.id, "video_asset_id": clip.id})
+                note(ctx, job.id, f"Lip-syncing scene {index} of {len(scenes)}")
+                try:
+                    task_id = self._call(
+                        job, avatar, "lip_sync",
+                        partial(avatar.submit_lip_sync, self._path(clip), self._path(narration),
+                                speech_info.audio_duration, key),
+                        scene=scene, require_paid_approval=False)
+                except AppError as exc:
+                    if exc.retryable and not exc.safe_to_resubmit:
+                        raise AppError(
+                            "SUBMISSION_UNCERTAIN",
+                            "The Lip Sync request may have been accepted; reconcile it before retrying.",
+                        ) from exc
+                    if not exc.safe_to_resubmit:
+                        self._set_lip_sync_state(job.id, scene.id, None)
+                    raise
+                state = {"state": "submitted", "task_id": task_id, "idempotency_key": key,
+                         "attempt": attempt,
+                         "submitted_at": (state or {}).get("submitted_at") or utcnow().isoformat(),
+                         "speech_asset_id": narration.id, "video_asset_id": clip.id}
+                self._set_lip_sync_state(job.id, scene.id, state)
+            status = avatar.poll(task_id)
+            if status.state == "pending":
+                return ctx.settings.provider_poll_interval_seconds
+            if status.state == "failed":
+                raise AppError("GENERATION_FAILED", status.error or "Magic Hour Lip Sync failed.")
+            with tempfile.TemporaryDirectory(dir=ctx.tmp) as folder:
+                out = status.result_path
+                if out is None:
+                    out = Path(folder) / "lip-sync.mp4"
+                    ctx.download(status.result_url, out, ctx.settings.max_download_size_mb * 1024 * 1024)
+                info = ctx.ff.probe(out)
+                if not info.has_video:
+                    raise AppError("MEDIA_INVALID", "Magic Hour Lip Sync output must contain video.")
+                if (info.duration + 0.1 < speech_info.duration
+                        or abs(info.duration - speech_info.duration) > max(0.75, speech_info.duration * 0.05)):
+                    raise AppError(
+                        "MEDIA_INVALID", "Lip Sync output does not preserve the complete narration duration.")
+                ctx.ff.verify_decodes(out)
+                add_asset(ctx, project.id, "lip_sync_video", out, scene_id=scene.id,
+                          provider="magic_hour", metadata={
+                              "task_id": task_id, "speech_provider": narration.provider,
+                              "speech_asset_id": narration.id, "speech_duration_ms": round(speech_info.duration * 1000),
+                              "video_asset_id": clip.id, "lip_sync_input_audio_asset_id": narration.id,
+                              "final_audio_source": "canonical_narration_asset",
+                              "lip_sync_output_audio_streams": info.audio_stream_count,
+                              "sync_status": "duration_validated_manual_review_required",
+                              "generation_version": scene.attempts, "lip_sync_quality_verified": False})
+            self._set_lip_sync_state(job.id, scene.id, {**state, "state": "completed"})
+            note(ctx, job.id, f"Scene {scene.scene_number} lip-sync output ready for review",
+                 lip_sync_done=index, lip_sync_total=len(scenes))
+            self._record_generation_credits(job, avatar, scene, status.credits_charged)
+        if scenes:
+            note(ctx, job.id, "Lip Sync ready", lip_sync_done=len(scenes),
+                 lip_sync_total=len(scenes))
+        return None
 
     def presenter_node(self, job: Job) -> float | None:
         project = self.ctx.repo.get(Project, job.project_id)
+        delay = self._lip_sync_cinematic_scenes(job, project)
+        if delay:
+            return delay
+        lip_sync_scenes = [scene for scene in project_service.project_scenes(self.ctx, project.id)
+                           if scene.lip_sync_required]
+        current = self.ctx.repo.get(Job, job.id)
+        if (lip_sync_scenes and current.progress_metadata.get("lip_sync_review_approved") is not True
+                and all(self._asset(project.id, "lip_sync_video", scene.id) for scene in lip_sync_scenes)):
+            transition(self.ctx, job.id, S.AWAITING_LIP_SYNC_REVIEW,
+                       "Review every Lip Sync scene before composition")
+            return None
 
         def submit(provider, scene: Scene) -> str:
             audio = self._need(project.id, "narration", scene.id)
@@ -823,9 +1032,8 @@ class Pipeline:
                 info = self.ctx.ff.probe(out)
                 if not info.has_video or info.duration <= 0:
                     raise AppError("MEDIA_INVALID", "The generated clip has no usable video.")
-                if (scene.scene_type == "cinematic" and provider.info.name == "magic_hour"
-                        and not info.has_audio):
-                    raise AppError("MEDIA_INVALID", "Magic Hour cinematic output has no generated audio.")
+                # Provider audio is optional: ElevenLabs narration is composed separately,
+                # and Magic Hour may be explicitly asked to return a silent video.
                 asset = add_asset(self.ctx, scene.project_id, "scene_clip", out, scene_id=scene.id,
                                   provider=provider.info.name,
                                   metadata={"task_id": scene.provider_task_id,
@@ -854,19 +1062,23 @@ class Pipeline:
             current_job = self.ctx.repo.get(Job, job.id)
             approval = current_job.progress_metadata.get("generation_approval", {})
             reserved = set(approval.get("reserved_operation_ids", []))
-            committed = sum(
+            committed_values = [
                 entry.get("actual_credits") if entry.get("actual_credits") is not None
-                else (entry.get("estimated_credits") or 0)
+                else entry.get("estimated_credits")
                 for entry in approval.get("operations", [])
-                if entry.get("operation_id") in reserved)
+                if entry.get("operation_id") in reserved]
+            committed = (sum(committed_values)
+                         if all(value is not None for value in committed_values) else None)
             estimate = approved_operation.get("estimated_credits")
             estimate_increased = (
                 (estimate is None and status.credits_charged > 0)
                 or (estimate is not None and status.credits_charged > estimate)
             )
-            if estimate_increased or committed > approval.get("approved_budget_credits", 0):
+            budget = approval.get("approved_budget_credits")
+            if estimate_increased or (budget is not None and committed is not None and committed > budget):
                 revised = {**approved_operation,
-                           "estimated_credits": max(estimate or 0, status.credits_charged)}
+                           "estimated_credits": (status.credits_charged if estimate is None
+                                                 else max(estimate, status.credits_charged))}
                 self._request_generation_approval(
                     current_job, self.ctx.repo.get(Project, job.project_id),
                     project_service.project_scenes(self.ctx, job.project_id), [revised])
@@ -900,10 +1112,28 @@ class Pipeline:
                 if scene.narration_text:
                     if not audio or not ctx.ff.probe(self._path(audio)).has_audio:
                         raise AppError("MEDIA_INVALID", "narration audio is missing")
+                synced = self._asset(job.project_id, "lip_sync_video", scene.id)
+                if synced:
+                    synced_info = ctx.ff.probe(self._path(synced))
+                    manifest = synced.metadata_json
+                    if (not scene.lip_sync_required or not audio or manifest.get("speech_asset_id") != audio.id
+                            or manifest.get("video_asset_id") != clip.id
+                            or manifest.get("final_audio_source") != "canonical_narration_asset"
+                            or manifest.get("lip_sync_input_audio_asset_id") != audio.id
+                            or not synced_info.has_video
+                            or synced_info.duration + 0.1 < (audio.duration or 0)
+                            or abs(synced_info.duration - (audio.duration or 0))
+                            > max(0.75, (audio.duration or 0) * 0.05)):
+                        raise AppError(
+                            "MEDIA_INVALID",
+                            "Lip-sync output does not match the approved narration and source video.",
+                        )
                 if scene.scene_type == "presenter":
-                    # Checks presence and length only; lip accuracy needs a human review.
-                    if not audio or not info.has_audio or abs(info.duration - (audio.duration or 0)) > 0.75:
-                        raise AppError("MEDIA_INVALID", "presenter audio and video lengths do not match")
+                    # The presenter render receives the saved narration; final mixing still
+                    # selects that canonical file independently of provider output audio.
+                    if (not audio or not info.has_video or info.duration + 0.1 < (audio.duration or 0)
+                            or abs(info.duration - (audio.duration or 0)) > 0.75):
+                        raise AppError("MEDIA_INVALID", "presenter video and narration lengths do not match")
             except AppError as exc:
                 ctx.repo.update(Scene, scene.id, status="FAILED", error_code=exc.code,
                                 error_message=exc.message)
@@ -919,20 +1149,26 @@ class Pipeline:
         clean_workdir(work)
         inputs = []
         for scene in scenes:
-            clip = self._need(project.id, "scene_clip", scene.id)
+            original_clip = self._need(project.id, "scene_clip", scene.id)
+            synced_clip = (self._asset(project.id, "lip_sync_video", scene.id)
+                           if scene.lip_sync_required else None)
+            clip = synced_clip or original_clip
             audio = self._asset(project.id, "narration", scene.id)
-            presenter = scene.scene_type == "presenter"
-            keep_clip_audio = presenter or (
-                scene.scene_type == "cinematic" and clip.provider == "magic_hour")
+            # The exact approved narration asset owns dialogue for every scene. This
+            # discards any audio carried by LTX, Talking Photo, or Lip Sync output.
+            keep_clip_audio = (
+                scene.scene_type == "cinematic" and original_clip.provider == "magic_hour"
+                and not audio and not self._elevenlabs_selected())
             cues = None
             if project.subtitles and audio and ctx.providers.transcriber:
                 cues = ctx.providers.transcriber.transcribe(self._path(audio))
             transition_style = "fade" if project.transition == "fade" and scene.transition == "fade" else "cut"
             inputs.append(SceneInput(
                 clip=self._path(clip), duration=scene.duration,
-                narration=self._path(audio) if audio and not presenter else None,
+                narration=self._path(audio) if audio else None,
                 text=scene.narration_text, transition=transition_style,
-                keep_clip_audio=keep_clip_audio, cues=cues))
+                keep_clip_audio=keep_clip_audio, fit_to_narration=scene.scene_type == "presenter",
+                cues=cues))
         width, height = target_size(project.aspect_ratio, project.resolution)
         music = self._asset(project.id, "music")
         options = CompositionOptions(width, height, project.narration_volume,

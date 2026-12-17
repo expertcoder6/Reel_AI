@@ -9,7 +9,7 @@ from app.core.exceptions import AppError
 from app.schemas.records import Asset, Project, new_id
 
 FOLDERS = {"reference_image": "references", "presenter_image": "images", "music": "uploads",
-           "scene_clip": "scenes", "narration": "audio", "subtitles": "subtitles",
+           "scene_clip": "scenes", "lip_sync_video": "scenes", "narration": "audio", "subtitles": "subtitles",
            "storyboard": "exports", "metadata": "exports", "final_video": "exports"}
 IMAGE_ROLES = ("reference_image", "presenter_image")
 

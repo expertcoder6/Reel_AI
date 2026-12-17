@@ -3,18 +3,10 @@
 Turn a text prompt or script into a finished MP4: AI storyboard, your approval, cinematic and
 talking-photo scenes, narration, music, subtitles, and FFmpeg composition.
 
-> **Latest safe audit. Read this first.**
-> The backend suite passed (86 passed, 3 real-provider tests skipped); after a small provider-status
-> fix, its focused integration tests passed (8 tests). Ruff, frontend typecheck and 9 UI tests passed.
-> The previous production build passed. Compose services are healthy; readiness and the
-> frontend return HTTP 200. One live prompt test produced a matching Gemini storyboard, but the
-> Agnes submission returned `PROVIDER_UNAVAILABLE`; the job ended `SUBMISSION_UNCERTAIN` without a
-> task ID or final MP4. The Agnes dashboard was not accessible, so provider-side task existence is
-> unknown. Its one-time trial approval is consumed: **do not retry or reset it**. Four existing MP4s
-> decode; the download route returned HTTP 200 for one. Database provenance identifies them as
-> mock-generated, so they do not prove real video quality. No provider calls were made during this
-> audit. Details:
-> [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
+> **Latest implementation audit.** The previous provider incident and deployment record is retained
+> in [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md). Current code, runtime checks,
+> validation limits, tests and controlled test steps are in
+> [docs/ARCHITECTURE_AUDIT_2026-12-16.md](docs/ARCHITECTURE_AUDIT_2026-12-16.md).
 
 ## Contents
 
@@ -44,11 +36,12 @@ strict rules so that nothing is spent without your say-so.
 - Persisted job state machine with history; recovery after worker restart.
 - Narration, uploaded background music with fades, burned-in subtitles, fade or cut transitions.
 - Paid usage disabled by default. No fallback to another provider, ever.
-- Per-operation approval before each real video, Talking Photo or speech generation. Magic Hour
-  text-to-video estimates credits first; integrations without a documented estimate show "unknown".
-- Presenter generation uses ElevenLabs speech followed by Magic Hour Talking Photo at 480p.
-  Cinematic LTX 2.5 requests native audio at 480p; the pipeline validates and preserves that audio
-  while mixing any separate narration during FFmpeg composition.
+- One job-level approval covers all planned provider operations and their complete known estimated
+  cost. Unknown paid costs stop generation until they can be estimated.
+- ElevenLabs is the canonical narration source when selected. Magic Hour LTX 2.5 requests silent
+  video in that workflow; optional Lip Sync consumes the approved narration and pauses for review.
+- FFmpeg uses one narration source per scene, keeps optional music as a separate mix input, and
+  validates the final MP4 streams, timing, codecs and duration.
 - Full mock mode: no keys, no cost.
 
 ## 3. Screenshots
@@ -111,19 +104,22 @@ flowchart TD
     C --> D{Approved?}
     D -->|edit| C
     D -->|yes| E[Preflight providers, presenter image]
-    E --> F[Cinematic scene clips]
-    F --> G[Narration audio]
-    G --> H[Talking-photo scenes]
-    H --> I[Validate assets]
-    I --> J[Compose with FFmpeg]
-    J --> K[Validate final MP4]
-    K --> L[Preview and download]
+    E --> F[Approve complete cost plan]
+    F --> G[Visual scene clips]
+    G --> H[Canonical narration]
+    H --> I[Optional Lip Sync for visible speakers]
+    I --> J{Review Lip Sync output}
+    J --> K[Validate assets]
+    K --> L[Compose with FFmpeg]
+    L --> M[Validate final MP4]
+    M --> N[Preview and download]
 ```
 
 Job states: `DRAFT → VALIDATING → QUEUED → SCRIPT_GENERATING → AWAITING_STORYBOARD_APPROVAL →
-REFERENCE_GENERATING → SCENE_GENERATING → VOICE_GENERATING → LIP_SYNC_GENERATING → ASSET_VALIDATING →
-COMPOSING → FINAL_VALIDATING → COMPLETED`, plus `PAUSED_QUOTA`, `AWAITING_USER_APPROVAL`, `FAILED`
-and `CANCELLED`. See [docs/WORKFLOW.md](docs/WORKFLOW.md).
+REFERENCE_GENERATING → SCENE_GENERATING → VOICE_GENERATING → LIP_SYNC_GENERATING →
+AWAITING_LIP_SYNC_REVIEW (when Lip Sync is requested) → ASSET_VALIDATING → COMPOSING →
+FINAL_VALIDATING → COMPLETED`, plus `PAUSED_QUOTA`, `AWAITING_USER_APPROVAL`, `FAILED` and
+`CANCELLED`. See [docs/WORKFLOW.md](docs/WORKFLOW.md).
 
 ## 7. Components
 

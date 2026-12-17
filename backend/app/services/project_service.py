@@ -36,13 +36,96 @@ def project_scenes(ctx: Context, project_id: str) -> list[Scene]:
     return sorted(ctx.repo.list(Scene, storyboard_id=current.id), key=lambda s: s.scene_number)
 
 
-def _check_limits(ctx: Context, board: Storyboard) -> None:
+def _check_limits(ctx: Context, board: Storyboard, target_duration: float | None = None) -> None:
     limits = ctx.runtime()
     try:
         board.check_limits(limits["max_scenes_per_project"], limits["max_video_duration_seconds"],
                            limits["max_scene_duration_seconds"])
+        if target_duration is not None:
+            if abs(board.target_duration_seconds - target_duration) > 0.5:
+                raise ValueError("storyboard target duration does not match the requested project duration")
+            board.check_target_duration(target_duration)
     except ValueError as exc:
         raise AppError("VALIDATION_ERROR", str(exc)) from exc
+
+
+def _storyboard_validation_error(exc: ValidationError) -> AppError:
+    messages = []
+    for error in exc.errors()[:5]:
+        location = error.get("loc", ())
+        scene_index = location[1] if len(location) > 1 and location[0] == "scenes" else None
+        message = error["msg"]
+        if scene_index is not None and not message.startswith("Scene "):
+            message = f"Scene {int(scene_index) + 1}: {message}"
+        messages.append(message)
+    return AppError("VALIDATION_ERROR", "; ".join(messages))
+
+
+def validate_lip_sync_capability(ctx: Context, project: Project, board: Storyboard) -> None:
+    """Validate the exact video + narration + Lip Sync combination before approval."""
+    scenes = [scene for scene in board.scenes if scene.lip_sync_required]
+    if not scenes:
+        return
+
+    def unsupported(message: str, **details) -> None:
+        raise AppError("UNSUPPORTED_CAPABILITY", message, details=details or None)
+
+    if not ctx.settings.enable_magic_hour_lip_sync:
+        unsupported("This storyboard requires Magic Hour Lip Sync, but ENABLE_MAGIC_HOUR_LIP_SYNC is off.",
+                    reason="feature_disabled")
+    if project.video_type == "presenter":
+        unsupported("Dedicated Lip Sync requires a cinematic video source.", reason="unsupported_video_type")
+
+    video = ctx.providers.get("video")
+    avatar = ctx.providers.get("avatar")
+    speech = ctx.providers.get("speech")
+    if (video.info.name != "magic_hour" or video.info.model != "ltx-2.5"
+            or "text_to_video" not in video.info.capabilities.operations):
+        unsupported("Lip Sync currently requires Magic Hour LTX-2.5 cinematic video.",
+                    reason="unsupported_video_provider")
+    if (avatar.info.name != "magic_hour"
+            or "lip_sync" not in avatar.info.capabilities.operations):
+        unsupported("The selected avatar provider does not support Magic Hour Lip Sync.",
+                    reason="unsupported_lip_sync_provider")
+    if speech.info.name != "elevenlabs" or getattr(speech, "extension", "") != "mp3":
+        unsupported("Lip Sync requires ElevenLabs narration in the supported MP3 format.",
+                    reason="unsupported_narration_provider")
+
+    missing = sorted(set(video.info.missing + avatar.info.missing + speech.info.missing))
+    if missing:
+        unsupported("Lip Sync needs configured Magic Hour and ElevenLabs credentials.",
+                    reason="missing_credentials", missing=missing)
+
+    video_caps = video.info.capabilities
+    avatar_caps = avatar.info.capabilities
+    if project.resolution not in video_caps.resolutions:
+        unsupported(f"Magic Hour LTX-2.5 does not support {project.resolution} for this project.",
+                    reason="unsupported_resolution")
+    if project.aspect_ratio not in video_caps.aspect_ratios:
+        unsupported(f"Magic Hour LTX-2.5 does not support {project.aspect_ratio} for this project.",
+                    reason="unsupported_aspect_ratio")
+    if any(not (video_caps.min_duration <= scene.duration_seconds <= video_caps.max_duration)
+           or scene.duration_seconds > avatar_caps.max_duration for scene in scenes):
+        unsupported("A Lip Sync scene duration is outside Magic Hour's supported input duration.",
+                    reason="unsupported_duration")
+
+
+def lip_sync_configuration(ctx: Context) -> dict:
+    """Safe capability summary for the UI; never exposes credential values."""
+    video = ctx.providers.get("video")
+    avatar = ctx.providers.get("avatar")
+    speech = ctx.providers.get("speech")
+    supported = (video.info.name == "magic_hour" and video.info.model == "ltx-2.5"
+                 and "text_to_video" in video.info.capabilities.operations
+                 and avatar.info.name == "magic_hour" and "lip_sync" in avatar.info.capabilities.operations
+                 and speech.info.name == "elevenlabs" and getattr(speech, "extension", "") == "mp3")
+    missing = sorted(set(video.info.missing + avatar.info.missing + speech.info.missing))
+    return {
+        "enabled": ctx.settings.enable_magic_hour_lip_sync,
+        "supported": supported,
+        "configured": not missing,
+        "available": ctx.settings.enable_magic_hour_lip_sync and supported and not missing,
+    }
 
 
 def create_project(ctx: Context, data: ProjectCreate, idempotency_key: str | None = None):
@@ -101,8 +184,9 @@ def save_storyboard(ctx: Context, project_id: str, content: dict) -> StoryboardR
     try:
         board = Storyboard.model_validate(content)
     except ValidationError as exc:
-        raise AppError("VALIDATION_ERROR", "; ".join(e["msg"] for e in exc.errors()[:5])) from exc
-    _check_limits(ctx, board)
+        raise _storyboard_validation_error(exc) from exc
+    project = ctx.repo.get(Project, project_id)
+    _check_limits(ctx, board, project.target_duration)
     version = latest_storyboard(ctx, project_id).version + 1
     return ctx.repo.add(StoryboardRecord(project_id=project_id, version=version,
                                          content_json=board.model_dump()))
@@ -115,17 +199,29 @@ def approve_storyboard(ctx: Context, project_id: str, version: int | None = None
     record = latest_storyboard(ctx, project_id)
     if version is not None and version != record.version:
         raise AppError("CONFLICT", "The storyboard changed. Reload and review it again.")
-    board = Storyboard.model_validate(record.content_json)
-    _check_limits(ctx, board)
+    try:
+        board = Storyboard.model_validate(record.content_json)
+    except ValidationError as exc:
+        raise _storyboard_validation_error(exc) from exc
+    project = ctx.repo.get(Project, project_id)
+    _check_limits(ctx, board, project.target_duration)
+    validate_lip_sync_capability(ctx, project, board)
     # Move the state first: a concurrent double approval fails here, before scenes are created.
     job = transition(ctx, job.id, S.REFERENCE_GENERATING, "Preparing references")
     ctx.repo.update(StoryboardRecord, record.id, approved_at=utcnow())
     for item in board.scenes:
         ctx.repo.add(Scene(
+            id=item.scene_id,
             project_id=project_id, storyboard_id=record.id, scene_number=item.scene_number,
             scene_type=item.scene_type, duration=item.duration_seconds, visual_prompt=item.visual_prompt,
-            narration_text=item.voiceover_text, camera_movement=item.camera_movement,
-            lighting=item.lighting, environment=item.environment, characters=item.characters,
+            # Legacy storyboards used voiceover_text as the dialogue source.
+            # For new lip-sync scenes, prefer the explicit dialogue field.
+            narration_text=(item.spoken_dialogue_text or item.voiceover_text
+                            if item.lip_sync_required else item.voiceover_text), camera_movement=item.camera_movement,
+            camera_framing=item.camera_framing, lighting=item.lighting, environment=item.environment,
+            characters=item.characters, character_id=item.character_id,
+            character_action=item.character_action, facial_expression=item.facial_expression,
+            speaker_visible=item.speaker_visible, lip_sync_required=item.lip_sync_required,
             transition=item.transition))
     return job
 
@@ -179,18 +275,31 @@ def rewrite_prompt(ctx: Context, project_id: str, scene_number: int, instruction
 def _reset_scene(ctx: Context, scene: Scene, *, drop_narration: bool) -> None:
     if scene.error_code == "SUBMISSION_UNCERTAIN" or scene.submit_state == "submitting":
         raise AppError("SUBMISSION_UNCERTAIN")
-    types = ["scene_clip"] + (["narration"] if drop_narration else [])
+    types = ["scene_clip", "lip_sync_video"] + (["narration"] if drop_narration else [])
     for asset_type in types:
         # Files stay on disk for history; only the scene link is removed.
         for asset in ctx.repo.list(Asset, scene_id=scene.id, asset_type=asset_type):
             ctx.repo.update(Asset, asset.id, scene_id=None)
+    for job in ctx.repo.list(Job, project_id=scene.project_id):
+        metadata = dict(job.progress_metadata)
+        task_states = dict(metadata.get("lip_sync_tasks", {}))
+        prior_task = task_states.pop(scene.id, None)
+        if prior_task is not None:
+            history = list(metadata.get("lip_sync_task_history", []))
+            history.append({"scene_id": scene.id, **prior_task, "detached_at": utcnow().isoformat()})
+            metadata["lip_sync_task_history"] = history
+            metadata["lip_sync_tasks"] = task_states
+        metadata.pop("lip_sync_review_approved", None)
+        if metadata != job.progress_metadata:
+            ctx.repo.update(Job, job.id, progress_metadata=metadata)
     ctx.repo.update(Scene, scene.id, status="PENDING", provider_task_id=None, submit_state="",
                     submitted_at=None, error_code=None, error_message=None)
 
 
 def _editable_job(ctx: Context, project_id: str) -> Job:
     job = latest_job(ctx, project_id)
-    if not job or job.status in ACTIVE or job.status in (S.CANCELLED, S.AWAITING_STORYBOARD_APPROVAL):
+    if not job or job.status in ACTIVE or job.status in (
+        S.CANCELLED, S.AWAITING_STORYBOARD_APPROVAL, S.AWAITING_LIP_SYNC_REVIEW):
         raise AppError("CONFLICT", "Scenes can be changed only when the job is stopped after approval.")
     if job.error_code == "GENERATION_APPROVAL_REQUIRED":
         pending = job.progress_metadata.get("pending_generation_approval")
@@ -222,6 +331,10 @@ def update_scene(ctx: Context, scene_id: str, data: SceneUpdate) -> Scene:
     merged = scene.model_copy(update=fields)
     if merged.scene_type == "presenter" and not merged.narration_text:
         raise AppError("VALIDATION_ERROR", "A presenter scene needs narration.")
+    if merged.lip_sync_required and (not merged.speaker_visible or not merged.narration_text):
+        raise AppError("VALIDATION_ERROR", "Lip Sync requires a visible speaker and approved dialogue.")
+    if merged.lip_sync_required and merged.scene_type != "cinematic":
+        raise AppError("VALIDATION_ERROR", "Presenter scenes use Talking Photo instead of an extra Lip Sync operation.")
     if merged.duration > ctx.runtime()["max_scene_duration_seconds"]:
         raise AppError("VALIDATION_ERROR", "The scene is too long.")
     if fields:
@@ -316,8 +429,9 @@ def approve_generation(ctx: Context, job_id: str, approval_key: str) -> Job:
             operations[operation_id] = entry
     approved_operations = list(operations.values())
     estimates = [entry.get("estimated_credits") for entry in approved_operations
-                 if isinstance(entry.get("estimated_credits"), (int, float))]
-    approved_budget = sum(estimates)
+                 if isinstance(entry.get("estimated_credits"), int | float)]
+    estimates_complete = all(entry.get("estimated_credits") is not None for entry in approved_operations)
+    approved_budget = sum(estimates) if estimates_complete else None
     requires_paid_approval = (
         ctx.settings.require_paid_generation_approval
         and any(entry.get("billing") in ("paid", "") for entry in approved_operations)
@@ -326,8 +440,8 @@ def approve_generation(ctx: Context, job_id: str, approval_key: str) -> Job:
         **previous,
         "operations": approved_operations,
         "approved_budget_credits": approved_budget,
-        "estimated_credits_complete": all(
-            entry.get("estimated_credits") is not None for entry in approved_operations),
+        "estimated_credits_complete": estimates_complete,
+        "estimated_credits_known_subtotal": sum(estimates) if estimates else None,
         "reserved_operation_ids": previous.get("reserved_operation_ids", []),
         "approved_at": utcnow().isoformat(),
     }
@@ -387,6 +501,35 @@ def approve_agnes_trial(ctx: Context, job_id: str) -> Job:
 
 def cancel_job(ctx: Context, job_id: str) -> Job:
     return transition(ctx, job_id, S.CANCELLED, "Cancelled by user")
+
+
+def approve_lip_sync_review(ctx: Context, job_id: str) -> Job:
+    job = ctx.repo.get(Job, job_id)
+    if job.status == S.LIP_SYNC_GENERATING and job.progress_metadata.get("lip_sync_review_approved") is True:
+        return job
+    if job.status != S.AWAITING_LIP_SYNC_REVIEW:
+        raise AppError("CONFLICT", "This job is not waiting for Lip Sync review.")
+    scenes = [scene for scene in project_scenes(ctx, job.project_id) if scene.lip_sync_required]
+    if not scenes:
+        raise AppError("CONFLICT", "The approved storyboard has no Lip Sync scenes to review.")
+    outputs = []
+    for scene in scenes:
+        output = next(iter(ctx.repo.list(Asset, scene_id=scene.id, asset_type="lip_sync_video")), None)
+        narration = next(iter(ctx.repo.list(Asset, scene_id=scene.id, asset_type="narration")), None)
+        source_video = next(iter(ctx.repo.list(Asset, scene_id=scene.id, asset_type="scene_clip")), None)
+        if (output is None or narration is None or source_video is None
+                or output.metadata_json.get("speech_asset_id") != narration.id
+                or output.metadata_json.get("video_asset_id") != source_video.id
+                or output.metadata_json.get("final_audio_source") != "canonical_narration_asset"
+                or output.metadata_json.get("lip_sync_quality_verified") is not False):
+            raise AppError("MEDIA_INVALID", f"Scene {scene.scene_number} Lip Sync output is not reviewable.")
+        outputs.append(output)
+    for output in outputs:
+        ctx.repo.update(Asset, output.id, metadata_json={
+            **output.metadata_json, "manual_review_approved": True,
+            "manual_review_approved_at": utcnow().isoformat()})
+    return transition(ctx, job_id, S.LIP_SYNC_GENERATING, "Lip Sync reviewed; continuing generation",
+                      progress_metadata={**job.progress_metadata, "lip_sync_review_approved": True})
 
 
 def update_project(ctx: Context, project_id: str, data: ProjectUpdate) -> Project:

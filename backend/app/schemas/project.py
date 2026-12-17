@@ -53,7 +53,13 @@ class SceneUpdate(BaseModel):
 
     visual_prompt: str | None = Field(default=None, min_length=3, max_length=2000)
     voiceover_text: str | None = Field(default=None, max_length=1000)
+    camera_framing: str | None = Field(default=None, max_length=200)
+    character_id: str | None = Field(default=None, max_length=100)
+    character_action: str | None = Field(default=None, max_length=500)
+    facial_expression: str | None = Field(default=None, max_length=300)
     scene_type: Literal["cinematic", "presenter"] | None = None
+    speaker_visible: bool | None = None
+    lip_sync_required: bool | None = None
     duration_seconds: float | None = Field(default=None, ge=2, le=30)
 
 

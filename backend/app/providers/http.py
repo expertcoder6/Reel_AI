@@ -103,7 +103,7 @@ def classify(response: httpx.Response, provider: str) -> AppError:
 
 
 class ProviderHTTP:
-    def __init__(self, provider: str, base_url: str, headers: dict[str, str], timeout: float,
+    def __init__(self, provider: str, base_url: str, headers: dict[str, str], timeout: float | httpx.Timeout,
                  max_retries: int = 2, transport: httpx.BaseTransport | None = None, sleep=time.sleep,
                  random_source=random.random):
         self.provider = provider
@@ -113,9 +113,13 @@ class ProviderHTTP:
                                    timeout=timeout, transport=transport)
 
     def request(self, method: str, url: str, *, idempotent: bool | None = None,
-                retry_limit: int | None = None, **kwargs) -> httpx.Response:
+                retry_limit: int | None = None, retry_read_timeout: bool | None = None,
+                retry_write_timeout: bool | None = None,
+                **kwargs) -> httpx.Response:
         """Retry idempotent calls on transient errors; others only if surely not accepted."""
         idempotent = method == "GET" if idempotent is None else idempotent
+        retry_read_timeout = idempotent if retry_read_timeout is None else retry_read_timeout
+        retry_write_timeout = idempotent if retry_write_timeout is None else retry_write_timeout
         retry_limit = self.max_retries if retry_limit is None else min(max(0, retry_limit), MAX_RETRIES)
         correlation_id = uuid4().hex
         request_method = method.upper()
@@ -157,10 +161,18 @@ class ProviderHTTP:
                 timeout_type = type(exc).__name__ if isinstance(exc, _TIMEOUT_TYPES) else "TimeoutException"
                 exception_type = timeout_type
                 elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+                uncertain_read = (timeout_type == "ReadTimeout" and not retry_read_timeout)
+                uncertain_write = (timeout_type == "WriteTimeout" and not retry_write_timeout)
+                uncertain_submission = uncertain_read or uncertain_write
+                timeout_message = (f"{self.provider} {timeout_type} after {elapsed_ms} ms "
+                                   f"(request {correlation_id}).")
+                if uncertain_submission:
+                    timeout_message += " The request outcome is uncertain; automatic resubmission is blocked."
                 error = AppError(
                     "PROVIDER_TIMEOUT",
-                    f"{self.provider} {timeout_type} after {elapsed_ms} ms "
-                    f"(request {correlation_id}).",
+                    timeout_message,
+                    retryable=not uncertain_submission,
+                    details={"outcome_uncertain": True} if uncertain_submission else None,
                 )
                 retry_after = None
             except httpx.ConnectError as exc:
@@ -175,6 +187,9 @@ class ProviderHTTP:
             transient_status = http_status in (500, 502, 503, 504) or error.code == "RATE_LIMITED"
             transient_network_error = http_status is None and error.code in (
                 "PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT")
+            uncertain_read = (timeout_type == "ReadTimeout" and not retry_read_timeout)
+            uncertain_write = (timeout_type == "WriteTimeout" and not retry_write_timeout)
+            uncertain_submission = uncertain_read or uncertain_write
             transient = error.retryable and (transient_status or transient_network_error)
             can_retry = transient and (idempotent or error.safe_to_resubmit) and attempt < retry_limit
             if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
@@ -187,7 +202,8 @@ class ProviderHTTP:
                 retry_status = "retrying"
             else:
                 delay = None
-                retry_status = "exhausted" if transient and attempt >= retry_limit else "not_retried"
+                retry_status = ("outcome_uncertain" if uncertain_submission else
+                                "exhausted" if transient and attempt >= retry_limit else "not_retried")
 
             elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
             diagnostic = {

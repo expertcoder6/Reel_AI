@@ -1,11 +1,13 @@
 """Environment configuration. Secrets are read here and never serialised to API responses."""
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 
 Billing = Literal["", "free", "trial", "paid"]
@@ -54,12 +56,15 @@ class Settings(BaseModel):
     magic_hour_api_key: SecretStr = SecretStr("")
     magic_hour_base_url: str = "https://api.magichour.ai"
     magic_hour_billing: Billing = ""
+    enable_magic_hour_lip_sync: bool = False
+    magic_hour_lip_sync_credits_per_frame: float | None = None
 
     elevenlabs_api_key: SecretStr = SecretStr("")
     elevenlabs_base_url: str = "https://api.elevenlabs.io"
     elevenlabs_model: str = "eleven_multilingual_v2"
     elevenlabs_voice_id: str = ""
     elevenlabs_billing: Billing = ""
+    elevenlabs_credits_per_character: float | None = None
 
     whisper_model: str = "small"
     whisper_device: str = "cpu"
@@ -80,6 +85,10 @@ class Settings(BaseModel):
     require_paid_generation_approval: bool = True
 
     provider_timeout_seconds: float = 120
+    provider_connect_timeout_seconds: float = 10
+    provider_read_timeout_seconds: float | None = None
+    provider_write_timeout_seconds: float | None = None
+    provider_pool_timeout_seconds: float = 10
     max_provider_retries: int = 2
     provider_poll_interval_seconds: float = 10
     provider_task_timeout_seconds: int = 1800
@@ -89,10 +98,45 @@ class Settings(BaseModel):
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
 
-    @field_validator("agnes_cost_per_second", "byteplus_cost_per_second", mode="before")
+    @property
+    def provider_http_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(
+            connect=self.provider_connect_timeout_seconds,
+            read=self.provider_read_timeout_seconds or self.provider_timeout_seconds,
+            write=self.provider_write_timeout_seconds or self.provider_timeout_seconds,
+            pool=self.provider_pool_timeout_seconds,
+        )
+
+    @field_validator("agnes_cost_per_second", "byteplus_cost_per_second",
+                     "elevenlabs_credits_per_character",
+                     "magic_hour_lip_sync_credits_per_frame", "provider_read_timeout_seconds",
+                     "provider_write_timeout_seconds", mode="before")
     @classmethod
     def _blank_is_none(cls, value):
         return None if value == "" else value
+
+    @field_validator("magic_hour_lip_sync_credits_per_frame")
+    @classmethod
+    def _positive_lip_sync_rate(cls, value: float | None) -> float | None:
+        if value is not None and value <= 0:
+            raise ValueError("Magic Hour Lip Sync credits per frame must be positive when configured.")
+        return value
+
+    @field_validator("elevenlabs_credits_per_character")
+    @classmethod
+    def _positive_elevenlabs_rate(cls, value: float | None) -> float | None:
+        if value is not None and (value <= 0 or not math.isfinite(value)):
+            raise ValueError("ElevenLabs credits per character must be positive when configured.")
+        return value
+
+    @field_validator("provider_timeout_seconds", "provider_connect_timeout_seconds",
+                     "provider_read_timeout_seconds", "provider_write_timeout_seconds",
+                     "provider_pool_timeout_seconds")
+    @classmethod
+    def _positive_provider_timeout(cls, value: float | None) -> float | None:
+        if value is not None and (value <= 0 or not math.isfinite(value)):
+            raise ValueError("Provider timeouts must be positive and finite.")
+        return value
 
     @field_validator("allow_automatic_paid_fallback")
     @classmethod
@@ -110,6 +154,23 @@ class Settings(BaseModel):
             if values[name] == "" and cls.model_fields[name].annotation in (int, float, bool):
                 del values[name]
         return cls.model_validate(values)
+
+    def validate_feature_configuration(self) -> None:
+        """Fail startup when an explicitly enabled feature cannot be executed."""
+        if not self.enable_magic_hour_lip_sync:
+            return
+        problems = []
+        if self.video_provider != "magic_hour":
+            problems.append("VIDEO_PROVIDER must be magic_hour")
+        if self.avatar_provider != "magic_hour":
+            problems.append("AVATAR_PROVIDER must be magic_hour")
+        if self.speech_provider != "elevenlabs":
+            problems.append("SPEECH_PROVIDER must be elevenlabs")
+        missing = self.missing_for("magic_hour") + self.missing_for("elevenlabs")
+        if missing:
+            problems.append("missing credentials/configuration: " + ", ".join(missing))
+        if problems:
+            raise ValueError("ENABLE_MAGIC_HOUR_LIP_SYNC=true is not usable: " + "; ".join(problems))
 
     def missing_for(self, provider: str) -> list[str]:
         """Names of unset variables a provider needs (values are never returned)."""
@@ -134,4 +195,6 @@ class Settings(BaseModel):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings.from_env()
+    settings = Settings.from_env()
+    settings.validate_feature_configuration()
+    return settings

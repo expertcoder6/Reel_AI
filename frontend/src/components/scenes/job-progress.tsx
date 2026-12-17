@@ -14,7 +14,9 @@ export function JobProgress({ job, events }: { job: Job; events: JobEvent[] }) {
   const detail: Record<string, string | undefined> = {
     SCENE_GENERATING: counts.cinematic_total ? `${counts.cinematic_done}/${counts.cinematic_total}` : undefined,
     VOICE_GENERATING: counts.voice_total ? `${counts.voice_done}/${counts.voice_total}` : undefined,
-    LIP_SYNC_GENERATING: counts.presenter_total ? `${counts.presenter_done}/${counts.presenter_total}` : undefined,
+    LIP_SYNC_GENERATING: counts.lip_sync_total
+      ? `Lip Sync ${counts.lip_sync_done ?? 0}/${counts.lip_sync_total}`
+      : counts.presenter_total ? `Presenter ${counts.presenter_done ?? 0}/${counts.presenter_total}` : undefined,
   };
   return (
     <Card className="space-y-3">
@@ -23,7 +25,9 @@ export function JobProgress({ job, events }: { job: Job; events: JobEvent[] }) {
       </div>
       <p className="text-sm text-slate-600">{job.current_step}</p>
       {job.error_message && (
-        <Notice kind="error"><strong>{job.error_code}</strong>: {job.error_message}</Notice>
+        <Notice kind="error"><strong>{job.error_code}</strong>: {job.error_message}
+          <span className="ml-1">({job.error_retryable ? "retryable" : "not retryable"})</span>
+        </Notice>
       )}
       <ol className="space-y-1 text-sm">
         {STAGES.map(([status, name]) => {

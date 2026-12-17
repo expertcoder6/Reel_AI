@@ -22,7 +22,7 @@ class BytePlusVideo(VideoProvider):
             settings.missing_for("byteplus_video"), settings.byteplus_cost_per_second)
         self.http = ProviderHTTP("byteplus", settings.byteplus_base_url,
                                  {"Authorization": f"Bearer {settings.byteplus_api_key.get_secret_value()}"},
-                                 settings.provider_timeout_seconds, settings.max_provider_retries, transport)
+                                 settings.provider_http_timeout, settings.max_provider_retries, transport)
 
     def submit(self, request: VideoRequest) -> str:
         content: list[dict] = [{"type": "text", "text": request.prompt}]

@@ -31,7 +31,8 @@ class SceneInput:
     narration: Path | None = None
     text: str = ""
     transition: str = "cut"
-    keep_clip_audio: bool = False  # preserve native audio; mix narration when supplied
+    keep_clip_audio: bool = False  # preserve native audio only when narration is absent
+    fit_to_narration: bool = False  # talking-photo scenes follow the approved speech duration
     cues: list[Cue] | None = None  # relative timings, e.g. from Whisper
 
 
@@ -50,13 +51,15 @@ class Composer:
         self.ff = ffmpeg
 
     def scene_length(self, scene: SceneInput) -> float:
-        if scene.keep_clip_audio:
-            clip_duration = self.ff.probe(scene.clip).duration
-            if scene.narration:
-                return max(clip_duration, self.ff.probe(scene.narration).duration + 0.3)
-            return clip_duration
         if scene.narration:
-            return max(scene.duration, self.ff.probe(scene.narration).duration + 0.3)
+            narration_duration = self.ff.probe(scene.narration).duration
+            if scene.fit_to_narration:
+                return narration_duration
+            # Do not let a shorter provider clip truncate independent TTS. The video
+            # is padded to match and the narration gets a small trailing visual hold.
+            return max(scene.duration, narration_duration + 0.3)
+        if scene.keep_clip_audio:
+            return self.ff.probe(scene.clip).duration
         return scene.duration
 
     def _normalise(self, scene: SceneInput, out: Path, length: float, opt: CompositionOptions) -> None:
@@ -75,22 +78,15 @@ class Composer:
             audio_fade = f",afade=t=in:st=0:d=0.05,afade=t=out:st={length - 0.05:.3f}:d=0.05"
 
         args = ["-i", str(scene.clip)]
-        if scene.keep_clip_audio:
-            if not info.has_audio:
-                raise AppError("MEDIA_INVALID", "A generated clip has no audio track.")
-            if scene.narration:
-                args += ["-i", str(scene.narration)]
-                audio_graph = (
-                    f"[0:a:0]{audio}[native];"
-                    f"[1:a:0]{audio},volume={opt.narration_volume}[voice];"
-                    "[native][voice]amix=inputs=2:duration=first:normalize=0,"
-                    f"alimiter=limit=0.95{audio_fade}[a]"
-                )
-            else:
-                audio_graph = f"[0:a:0]{audio},volume={opt.narration_volume}{audio_fade}[a]"
-        elif scene.narration:
+        if scene.narration:
+            # Narration is the sole voice source. Never mix provider-native speech
+            # or audio into it; optional background music is mixed later, separately.
             args += ["-i", str(scene.narration)]
             audio_graph = f"[1:a:0]{audio},volume={opt.narration_volume}{audio_fade}[a]"
+        elif scene.keep_clip_audio:
+            if not info.has_audio:
+                raise AppError("MEDIA_INVALID", "A generated clip has no audio track.")
+            audio_graph = f"[0:a:0]{audio},volume={opt.narration_volume}{audio_fade}[a]"
         else:
             args += ["-f", "lavfi", "-i", f"anullsrc=r={SAMPLE_RATE}:cl=stereo"]
             audio_graph = f"[1:a:0]{audio}{audio_fade}[a]"
@@ -163,10 +159,26 @@ class Composer:
         info = self.ff.probe(path)
         if not (info.has_video and info.has_audio):
             raise AppError("MEDIA_INVALID", "The final video lacks a video or audio stream.")
+        if info.audio_stream_count != 1:
+            raise AppError("MEDIA_INVALID", "The final video must contain exactly one mixed audio stream.")
         if (info.width, info.height) != (width, height):
             raise AppError("MEDIA_INVALID", "The final video has the wrong dimensions.")
+        if info.video_codec != "h264" or info.audio_codec != "aac":
+            raise AppError("MEDIA_INVALID", "The final video must use H.264 video and AAC audio.")
+        if info.frame_rate is None or abs(info.frame_rate - FPS) > 0.01:
+            raise AppError("MEDIA_INVALID", "The final video has an unexpected frame rate.")
+        if info.sample_rate != SAMPLE_RATE or info.audio_channels != 2:
+            raise AppError("MEDIA_INVALID", "Final audio must be 48 kHz stereo.")
+        if (info.video_start_time is None or info.audio_start_time is None
+                or abs(info.video_start_time) > 0.05 or abs(info.audio_start_time) > 0.05
+                or abs(info.video_start_time - info.audio_start_time) > 0.05):
+            raise AppError("MEDIA_INVALID", "Final audio and video do not start in sync.")
         if abs(info.duration - expected) > max(0.75, expected * 0.03):
             raise AppError("MEDIA_INVALID", "The final video duration is unexpected.")
+        if info.video_duration is None or abs(info.video_duration - expected) > max(0.75, expected * 0.03):
+            raise AppError("MEDIA_INVALID", "The final video stream duration is unexpected.")
+        if info.audio_duration is None or abs(info.audio_duration - expected) > max(0.75, expected * 0.03):
+            raise AppError("MEDIA_INVALID", "The final audio duration is unexpected.")
         self.ff.verify_decodes(path)
         return info
 
